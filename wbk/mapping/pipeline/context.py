@@ -138,20 +138,37 @@ class MappingContext:
                 normalized_keys.append((norm_label, norm_value))
         if not normalized_keys:
             return
-        items_found = self.item_searcher.find_items_by_label_and_snak(
+        qids_found = self.item_searcher.find_qids_by_label_and_snak(
             normalized_keys,
             property_id=property_id,
             property_datatype=property_datatype,
             language=self.language,
             allow_ambiguous=allow_ambiguous,
         )
-        for (label, value), item in items_found.items():
-            qid = item.get("id") if item else None
+        for (label, value), qid in qids_found.items():
             if qid:
                 norm_label = self._normalize_term(label)
                 norm_value = self._normalize_unique_value(value, property_datatype)
                 if norm_label and norm_value:
                     self.qid_cache_snak[(norm_label, property_id, norm_value)] = qid
+
+    def get_qids_for_snaks_from_cache(
+        self,
+        keys: Iterable[Tuple[str, str]],
+        property_id: str,
+        property_datatype: str | None,
+    ) -> dict[tuple[str, str], str]:
+        """Return cached qids for label+snak keys using normalized values."""
+        found: dict[tuple[str, str], str] = {}
+        for label, value in keys:
+            norm_label = self._normalize_term(label)
+            norm_value = self._normalize_unique_value(value, property_datatype)
+            if not norm_label or not norm_value:
+                continue
+            qid = self.qid_cache_snak.get((norm_label, property_id, norm_value))
+            if qid:
+                found[(norm_label, norm_value)] = qid
+        return found
 
     def ensure_qids_for_labels_and_descriptions(
         self,
@@ -166,12 +183,11 @@ class MappingContext:
                 normalized_pairs.append((norm_label, norm_desc))
         if not normalized_pairs:
             return
-        items_found = self.item_searcher.find_items_by_labels_and_descriptions(
+        qids_found = self.item_searcher.find_qids_by_labels_and_descriptions(
             normalized_pairs,
             language=self.language,
         )
-        for (label, desc), item in items_found.items():
-            qid = item.get("id") if item else None
+        for (label, desc), qid in qids_found.items():
             if qid:
                 norm_label = self._normalize_term(label)
                 norm_desc = self._normalize_term(desc)
@@ -226,13 +242,12 @@ class MappingContext:
             return cached
 
         # Fallback to on-demand lookup
-        found_items = self.item_searcher.find_items_by_labels_and_descriptions(
+        found_qids = self.item_searcher.find_qids_by_labels_and_descriptions(
             [(norm_label, norm_desc)],
             language=self.language,
         )
-        item = found_items.get((norm_label, norm_desc))
-        if item:
-            qid = item.get("id")
+        qid = found_qids.get((norm_label, norm_desc))
+        if qid:
             self.qid_cache_label_desc[(norm_label, norm_desc)] = qid
             return qid
         return None
@@ -267,15 +282,14 @@ class MappingContext:
             return cached
 
         # Fallback to on-demand lookup
-        found_items = self.item_searcher.find_items_by_label_and_snak(
+        found_qids = self.item_searcher.find_qids_by_label_and_snak(
             [(norm_label, norm_value)],
             property_id=property_id,
             property_datatype=self.get_property_datatype(property_label_or_id),
             language=self.language,
         )
-        item = found_items.get((norm_label, norm_value))
-        if item:
-            qid = item.get("id")
+        qid = found_qids.get((norm_label, norm_value))
+        if qid:
             self.qid_cache_snak[(norm_label, property_id, norm_value)] = qid
             return qid
         return None

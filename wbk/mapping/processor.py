@@ -570,6 +570,21 @@ class MappingProcessor:
         else:
             raise ValueError(f"Unknown search mode: {search_mode}")
 
+    def _cache_items_for_qids(
+        self,
+        qids: list[str],
+        context: MappingContext,
+    ) -> None:
+        """Hydrate and cache full items only when update logic requires them."""
+        if not qids:
+            return
+        items_by_qid = context.item_searcher.find_items_by_qids(
+            qids,
+            language=context.language,
+        )
+        for item in items_by_qid.values():
+            context.cache_item(item)
+
     def _search_by_label(
         self,
         chunk: pd.DataFrame,
@@ -582,17 +597,20 @@ class MappingProcessor:
         labels = chunk["__label"].dropna().unique().tolist()
         context.ensure_qids_for_labels(labels)
 
-        items_found = context.item_searcher.find_items_by_labels(
+        qids_found = context.item_searcher.find_qids_by_labels(
             labels,
-            language=context.language,
             allow_ambiguous=allow_ambiguous,
         )
 
         found_records = []
-        for label, item in items_found.items():
-            if item:
-                context.cache_item(item)
-                found_records.append({"__label": label, "__qid": item.get("id")})
+        qids_to_hydrate: list[str] = []
+        for label, qid in qids_found.items():
+            if qid:
+                found_records.append({"__label": label, "__qid": qid})
+                qids_to_hydrate.append(qid)
+
+        if self.updater and qids_to_hydrate:
+            self._cache_items_for_qids(list(dict.fromkeys(qids_to_hydrate)), context)
 
         if found_records:
             found_df = pd.DataFrame(found_records)
@@ -614,19 +632,23 @@ class MappingProcessor:
         )
         context.ensure_qids_for_labels_and_descriptions(pairs)
 
-        items_found = context.item_searcher.find_items_by_labels_and_descriptions(
+        qids_found = context.item_searcher.find_qids_by_labels_and_descriptions(
             pairs, language=context.language
         )
 
         found_records = []
-        for (label, desc), item in items_found.items():
-            if item:
-                context.cache_item(item)
+        qids_to_hydrate: list[str] = []
+        for (label, desc), qid in qids_found.items():
+            if qid:
                 found_records.append({
                     "__label": label,
                     "__description": desc,
-                    "__qid": item.get("id"),
+                    "__qid": qid,
                 })
+                qids_to_hydrate.append(qid)
+
+        if self.updater and qids_to_hydrate:
+            self._cache_items_for_qids(list(dict.fromkeys(qids_to_hydrate)), context)
 
         if found_records:
             found_df = pd.DataFrame(found_records)
@@ -656,23 +678,25 @@ class MappingProcessor:
             allow_ambiguous=allow_ambiguous,
         )
 
-        items_found = context.item_searcher.find_items_by_label_and_snak(
+        qids_found = context.get_qids_for_snaks_from_cache(
             keys,
-            property_id=property_id,
-            property_datatype=datatype,
-            language=context.language,
-            allow_ambiguous=allow_ambiguous,
+            property_id,
+            datatype,
         )
 
         found_records = []
-        for (label, snak_value), item in items_found.items():
-            if item:
-                context.cache_item(item)
+        qids_to_hydrate: list[str] = []
+        for (label, snak_value), qid in qids_found.items():
+            if qid:
                 found_records.append({
                     "__label": label,
                     "__snak_value": snak_value,
-                    "__qid": item.get("id"),
+                    "__qid": qid,
                 })
+                qids_to_hydrate.append(qid)
+
+        if self.updater and qids_to_hydrate:
+            self._cache_items_for_qids(list(dict.fromkeys(qids_to_hydrate)), context)
 
         if found_records:
             found_df = pd.DataFrame(found_records)
