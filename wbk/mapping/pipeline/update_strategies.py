@@ -102,6 +102,8 @@ class CreateItemsStep(BatchMixin):
             items.append(item)
 
         self._flush_items(items, new=True)
+        # Newly created items can turn prior lookup misses into hits.
+        context.clear_negative_qid_caches()
 
 
 class UpdateStrategy(BatchMixin, ABC):

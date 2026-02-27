@@ -27,16 +27,28 @@ class MappingContext:
         self.pid_cache: dict[str, Dict[str, str | None]] = {}
         # label -> qid cache (label-only lookups)
         self.qid_cache_label: dict[str, str] = {}
+        # label misses (not found)
+        self.qid_cache_label_miss: set[str] = set()
         # (label, description) -> qid cache
         self.qid_cache_label_desc: dict[tuple[str, str], str] = {}
+        # (label, description) misses (not found)
+        self.qid_cache_label_desc_miss: set[tuple[str, str]] = set()
         # (label, property_id, snak_value) -> qid
         self.qid_cache_snak: dict[tuple[str, str, str], str] = {}
+        # (label, property_id, snak_value) misses (not found)
+        self.qid_cache_snak_miss: set[tuple[str, str, str]] = set()
         # Backward compatibility alias
         self.qid_cache_unique = self.qid_cache_snak
         # qid -> full item entity cache
         self.item_cache: dict[str, dict] = {}
         self.db_connection = DBConnection()
         self.item_searcher = RaiseWikibaseBackend()
+
+    def clear_negative_qid_caches(self) -> None:
+        """Clear negative lookup caches after creates (misses may become hits)."""
+        self.qid_cache_label_miss.clear()
+        self.qid_cache_label_desc_miss.clear()
+        self.qid_cache_snak_miss.clear()
 
     def ensure_properties(self, mapping: MappingRule) -> None:
         """Populate the property cache (id + datatype) using labels from statements."""
@@ -86,12 +98,22 @@ class MappingContext:
         normalized = [lbl for lbl in normalized if lbl]
         if not normalized:
             return
-        qids_found = self.item_searcher.find_items_by_labels_optimized(
-            list(dict.fromkeys(normalized))
-        )
-        for label, qid in qids_found.items():
+        pending: list[str] = []
+        for label in dict.fromkeys(normalized):
+            if label in self.qid_cache_label or label in self.qid_cache_label_miss:
+                continue
+            pending.append(label)
+        if not pending:
+            return
+
+        qids_found = self.item_searcher.find_items_by_labels_optimized(pending)
+        for label in pending:
+            qid = qids_found.get(label)
             if qid:
                 self.qid_cache_label[label] = qid
+                self.qid_cache_label_miss.discard(label)
+            else:
+                self.qid_cache_label_miss.add(label)
 
     def cache_item(self, item: dict | None) -> None:
         """Store a full item entity by qid for reuse."""
@@ -130,6 +152,9 @@ class MappingContext:
         allow_ambiguous: bool = False,
     ) -> None:
         """Populate qid cache for label + snak (property-value) combinations."""
+        if not property_id:
+            return
+
         normalized_keys = []
         for label, value in keys:
             norm_label = self._normalize_term(label)
@@ -138,19 +163,32 @@ class MappingContext:
                 normalized_keys.append((norm_label, norm_value))
         if not normalized_keys:
             return
+
+        pending: list[tuple[str, str]] = []
+        for norm_label, norm_value in dict.fromkeys(normalized_keys):
+            cache_key = (norm_label, property_id, norm_value)
+            if cache_key in self.qid_cache_snak or cache_key in self.qid_cache_snak_miss:
+                continue
+            pending.append((norm_label, norm_value))
+
+        if not pending:
+            return
+
         qids_found = self.item_searcher.find_qids_by_label_and_snak(
-            normalized_keys,
+            pending,
             property_id=property_id,
             property_datatype=property_datatype,
             language=self.language,
             allow_ambiguous=allow_ambiguous,
         )
-        for (label, value), qid in qids_found.items():
+        for label, value in pending:
+            cache_key = (label, property_id, value)
+            qid = qids_found.get((label, value))
             if qid:
-                norm_label = self._normalize_term(label)
-                norm_value = self._normalize_unique_value(value, property_datatype)
-                if norm_label and norm_value:
-                    self.qid_cache_snak[(norm_label, property_id, norm_value)] = qid
+                self.qid_cache_snak[cache_key] = qid
+                self.qid_cache_snak_miss.discard(cache_key)
+            else:
+                self.qid_cache_snak_miss.add(cache_key)
 
     def get_qids_for_snaks_from_cache(
         self,
@@ -183,16 +221,26 @@ class MappingContext:
                 normalized_pairs.append((norm_label, norm_desc))
         if not normalized_pairs:
             return
+        pending: list[tuple[str, str]] = []
+        for pair in dict.fromkeys(normalized_pairs):
+            if pair in self.qid_cache_label_desc or pair in self.qid_cache_label_desc_miss:
+                continue
+            pending.append(pair)
+        if not pending:
+            return
+
         qids_found = self.item_searcher.find_qids_by_labels_and_descriptions(
-            normalized_pairs,
+            pending,
             language=self.language,
         )
-        for (label, desc), qid in qids_found.items():
+        for label, desc in pending:
+            cache_key = (label, desc)
+            qid = qids_found.get(cache_key)
             if qid:
-                norm_label = self._normalize_term(label)
-                norm_desc = self._normalize_term(desc)
-                if norm_label and norm_desc:
-                    self.qid_cache_label_desc[(norm_label, norm_desc)] = qid
+                self.qid_cache_label_desc[cache_key] = qid
+                self.qid_cache_label_desc_miss.discard(cache_key)
+            else:
+                self.qid_cache_label_desc_miss.add(cache_key)
 
     def get_property_info(self, property_label_or_id: str) -> tuple[str, str | None]:
         """Resolve property id and datatype by label or id."""
@@ -240,16 +288,21 @@ class MappingContext:
         cached = self.qid_cache_label_desc.get((norm_label, norm_desc))
         if cached:
             return cached
+        cache_key = (norm_label, norm_desc)
+        if cache_key in self.qid_cache_label_desc_miss:
+            return None
 
         # Fallback to on-demand lookup
         found_qids = self.item_searcher.find_qids_by_labels_and_descriptions(
-            [(norm_label, norm_desc)],
+            [cache_key],
             language=self.language,
         )
-        qid = found_qids.get((norm_label, norm_desc))
+        qid = found_qids.get(cache_key)
         if qid:
-            self.qid_cache_label_desc[(norm_label, norm_desc)] = qid
+            self.qid_cache_label_desc[cache_key] = qid
+            self.qid_cache_label_desc_miss.discard(cache_key)
             return qid
+        self.qid_cache_label_desc_miss.add(cache_key)
         return None
 
     def get_qid_by_unique_key(
@@ -280,18 +333,23 @@ class MappingContext:
         cached = self.qid_cache_snak.get((norm_label, property_id, norm_value))
         if cached:
             return cached
+        cache_key = (norm_label, property_id, norm_value)
+        if cache_key in self.qid_cache_snak_miss:
+            return None
 
         # Fallback to on-demand lookup
         found_qids = self.item_searcher.find_qids_by_label_and_snak(
             [(norm_label, norm_value)],
             property_id=property_id,
-            property_datatype=self.get_property_datatype(property_label_or_id),
+            property_datatype=property_datatype,
             language=self.language,
         )
         qid = found_qids.get((norm_label, norm_value))
         if qid:
-            self.qid_cache_snak[(norm_label, property_id, norm_value)] = qid
+            self.qid_cache_snak[cache_key] = qid
+            self.qid_cache_snak_miss.discard(cache_key)
             return qid
+        self.qid_cache_snak_miss.add(cache_key)
         return None
 
 
