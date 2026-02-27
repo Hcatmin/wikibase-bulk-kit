@@ -50,47 +50,63 @@ class MappingContext:
         self.qid_cache_label_desc_miss.clear()
         self.qid_cache_snak_miss.clear()
 
-    def ensure_properties(self, mapping: MappingRule) -> None:
-        """Populate the property cache (id + datatype) using labels from statements."""
+    def _collect_property_labels_from_value_spec(
+        self,
+        value_spec: Any,
+        labels: set[str],
+    ) -> None:
+        """Collect property labels from ValueDefinition.snak specs recursively."""
+        if isinstance(value_spec, ValueDefinition):
+            if value_spec.snak and value_spec.snak.property:
+                labels.add(value_spec.snak.property)
+            return
+        if isinstance(value_spec, list):
+            for elem in value_spec:
+                self._collect_property_labels_from_value_spec(elem, labels)
+
+    def _collect_property_labels_from_statement(
+        self,
+        statement: StatementDefinition,
+        labels: set[str],
+    ) -> None:
+        labels.add(statement.property)
+        self._collect_property_labels_from_value_spec(statement.value, labels)
+
+        for qualifier in _iter_claims(statement.qualifiers):
+            labels.add(qualifier.property)
+            self._collect_property_labels_from_value_spec(qualifier.value, labels)
+
+        for reference in _iter_claims(statement.references):
+            labels.add(reference.property)
+            self._collect_property_labels_from_value_spec(reference.value, labels)
+
+    def _collect_property_labels(self, mapping: MappingRule) -> set[str]:
         labels: set[str] = set()
 
-        statements = mapping.statements
+        if mapping.statements:
+            for statement in mapping.statements:
+                self._collect_property_labels_from_statement(statement, labels)
+
         statement_matcher = mapping.item.snak
-
-        def _collect_statement_matcher_from_value(value_spec: Any):
-            """Recursively collect property labels from ValueDefinition.snak."""
-            if isinstance(value_spec, ValueDefinition):
-                if value_spec.snak and value_spec.snak.property:
-                    labels.add(value_spec.snak.property)
-                return
-            if isinstance(value_spec, list):
-                for elem in value_spec:
-                    _collect_statement_matcher_from_value(elem)
-
-        def _collect_from_statement(statement: StatementDefinition):
-            labels.add(statement.property)
-            _collect_statement_matcher_from_value(statement.value)
-            for qualifier in _iter_claims(statement.qualifiers):
-                labels.add(qualifier.property)
-                _collect_statement_matcher_from_value(qualifier.value)
-            for reference in _iter_claims(statement.references):
-                labels.add(reference.property)
-                _collect_statement_matcher_from_value(reference.value)
-
-        if statements:
-            for stmt in statements:
-                _collect_from_statement(stmt)
-
         if statement_matcher and statement_matcher.property:
             labels.add(statement_matcher.property)
 
+        return labels
+
+    def _cache_property_info_for_labels(self, labels: set[str]) -> None:
         for label in labels:
             if label in self.pid_cache:
                 continue
+
             pid, datatype = self.db_connection.find_property_info(label)
             if not pid:
                 raise ValueError(f"Property not found: {label}")
             self.pid_cache[label] = {"id": pid, "datatype": datatype}
+
+    def ensure_properties(self, mapping: MappingRule) -> None:
+        """Populate the property cache (id + datatype) using labels from statements."""
+        labels = self._collect_property_labels(mapping)
+        self._cache_property_info_for_labels(labels)
 
     def ensure_qids_for_labels(self, labels: Iterable[str]) -> None:
         """Populate qid cache for label-only wikibase-item references."""
