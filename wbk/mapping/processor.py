@@ -505,42 +505,49 @@ class MappingProcessor:
                         allow_ambiguous=allow_duplicates,
                     )
 
-                    df_existing = chunk.merge(
-                        found_df,
-                        on=merge_columns,
-                        how="inner",
-                    )
-                    df_new = (
-                        chunk.merge(
-                            found_df[merge_columns],
+                    df_existing: pd.DataFrame | None = None
+                    df_new: pd.DataFrame | None = None
+
+                    if self.updater:
+                        df_existing = chunk.merge(
+                            found_df,
                             on=merge_columns,
-                            how="left",
-                            indicator=True,
+                            how="inner",
                         )
-                        .loc[lambda x: x["_merge"] == "left_only"]
-                        .drop(columns=["_merge"])
-                    )
+
+                    if create_enabled:
+                        if found_df.empty:
+                            df_new = chunk
+                        else:
+                            df_new = (
+                                chunk.merge(
+                                    found_df[merge_columns],
+                                    on=merge_columns,
+                                    how="left",
+                                    indicator=True,
+                                )
+                                .loc[lambda x: x["_merge"] == "left_only"]
+                                .drop(columns=["_merge"])
+                            )
+
                     del found_df
                     del chunk
 
-                    if create_enabled and not df_new.empty:
+                    if create_enabled and df_new is not None and not df_new.empty:
                         self.creator.run(df_new, mapping, context)
                         created_count += len(df_new)
-                        del df_new
-                    elif not create_enabled and not df_new.empty:
+                    elif not create_enabled and df_new is not None and not df_new.empty:
                         print(
                             f"[V2] Skipping creation for {len(df_new)} rows "
                             f"(create disabled for mapping: {mapping.item.label})"
                         )
-                        del df_new
 
-                    if self.updater and not df_existing.empty:
+                    if self.updater and df_existing is not None and not df_existing.empty:
                         self.updater.run(df_existing, mapping, context)
                         if "__qid" in df_existing.columns:
                             updated_count += df_existing["__qid"].nunique()
                         else:
                             updated_count += len(df_existing)
-                        del df_existing
         finally:
             reader.close()
         return created_count, updated_count
