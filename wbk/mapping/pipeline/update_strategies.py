@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import copy
 from abc import ABC, abstractmethod
-from typing import Type, Any, NamedTuple
+from typing import Type, Any, NamedTuple, Callable
 
 import pandas as pd
 
 from RaiseWikibase.datamodel import entity, label, description
 from RaiseWikibase.raiser import batch
-from RaiseWikibase.utils import is_same_claim, is_same_snak
+from RaiseWikibase.utils import is_same_claim
 
 from ..models import MappingRule, UpdateAction, StatementDefinition, CSVFileConfig
 from .context import MappingContext
 from .claim_builder import ClaimBuilder
+from .claim_matching import ClaimMatching
 
 
 class BatchMixin:
@@ -109,6 +110,14 @@ class CreateItemsStep(BatchMixin):
 class UpdateStrategy(BatchMixin, ABC):
     """Base class for update strategies."""
 
+    ClaimMatchFn = Callable[[dict, dict], bool]
+    ClaimOnMatchFn = Callable[[list[dict], int, dict, dict], None]
+    ClaimApplyFn = Callable[[list[dict], dict], None]
+    StatementPropertyFn = Callable[
+        [pd.Series, dict[str, list[dict]], StatementDefinition, str, MappingContext],
+        None,
+    ]
+
     class RowContext(NamedTuple):
         row: pd.Series
         label: str
@@ -152,25 +161,46 @@ class UpdateStrategy(BatchMixin, ABC):
             statements.append(extra)
         return statements
 
+    @staticmethod
+    def _row_item_dict(row: pd.Series) -> dict | None:
+        row_item = row.get("__item")
+        if isinstance(row_item, dict):
+            return row_item
+        return None
+
+    def _resolve_row_qid(self, row: pd.Series) -> str | None:
+        qid = row.get("__qid")
+        if qid is not None:
+            return qid
+
+        row_item = self._row_item_dict(row)
+        if not row_item:
+            return None
+        return row_item.get("id")
+
     def _get_or_init_item(
         self,
         row: pd.Series,
         context: MappingContext,
     ) -> dict | None:
         """Return a working item dict for this row, initializing once per qid."""
-        qid = row.get("__qid")
-        if qid is None and isinstance(row.get("__item"), dict):
-            qid = row["__item"].get("id")
+        qid = self._resolve_row_qid(row)
         if not qid:
             return None
 
-        if qid not in self._working_items:
-            base_item = context.get_item(qid) or row.get("__item")
-            if not base_item:
-                return None
-            self._working_items[qid] = copy.deepcopy(base_item)
+        cached_item = self._working_items.get(qid)
+        if cached_item:
+            return cached_item
 
-        return self._working_items[qid]
+        base_item = context.get_item(qid)
+        if not base_item:
+            base_item = self._row_item_dict(row)
+        if not base_item:
+            return None
+
+        working_item = copy.deepcopy(base_item)
+        self._working_items[qid] = working_item
+        return working_item
 
     def _flush_working_items(self, new: bool, context: MappingContext) -> None:
         """Flush all accumulated working items, refresh cache, and clear state."""
@@ -203,106 +233,202 @@ class UpdateStrategy(BatchMixin, ABC):
     ):
         """Yield (property_id, claim_dict) for valid claims built from row."""
         for statement in statements:
-            claim_dict = self.claim_builder.build_claim(
-                statement, row, context
-            )
-            if not claim_dict:
-                continue
-
             property_id_stmt, _ = context.get_property_info(statement.property)
             if not property_id_stmt:
                 continue
 
-            claims_for_property = claim_dict.get(property_id_stmt) or []
-            if not claims_for_property:
+            claim = self._build_claim_for_property(
+                statement=statement,
+                row=row,
+                context=context,
+                property_id_stmt=property_id_stmt,
+            )
+            if not claim:
                 continue
 
-            yield property_id_stmt, claims_for_property[0]
+            yield property_id_stmt, claim
 
-    def _build_claim_for_statement(
+    @staticmethod
+    def _first_claim_for_property(
+        claim_dict: dict | None,
+        property_id_stmt: str,
+    ) -> dict | None:
+        if not claim_dict:
+            return None
+        claims_for_property = claim_dict.get(property_id_stmt) or []
+        if not claims_for_property:
+            return None
+        return claims_for_property[0]
+
+    def _build_claim_for_property(
         self,
         statement: StatementDefinition,
         row: pd.Series,
         context: MappingContext,
+        property_id_stmt: str,
     ) -> dict | None:
         claim_dict = self.claim_builder.build_claim(
             statement,
             row,
             context,
         )
-        if not claim_dict:
-            return None
-
-        property_id_stmt, _ = context.get_property_info(statement.property)
-        if not property_id_stmt:
-            return None
-
-        claims_for_property = claim_dict.get(property_id_stmt) or []
-        if not claims_for_property:
-            return None
-
-        return claims_for_property[0]
+        return self._first_claim_for_property(claim_dict, property_id_stmt)
 
     @staticmethod
     def _mainsnak_values_equal(claim1: dict, claim2: dict) -> bool:
-        """Check if mainsnak datavalues are equal."""
-        mainsnak1 = claim1.get("mainsnak", {})
-        mainsnak2 = claim2.get("mainsnak", {})
-        datavalue1 = mainsnak1.get("datavalue", {})
-        datavalue2 = mainsnak2.get("datavalue", {})
-        return datavalue1.get("value") == datavalue2.get("value")
+        return ClaimMatching.mainsnak_values_equal(claim1, claim2)
 
     @staticmethod
     def _reference_blocks_equal(reference1: dict, reference2: dict) -> bool:
-        """Compare two reference blocks by snaks-order and snak values."""
-        snaks1 = reference1.get("snaks", {})
-        snaks2 = reference2.get("snaks", {})
-        order1 = reference1.get("snaks-order", [])
-        order2 = reference2.get("snaks-order", [])
-
-        if set(order1) != set(order2):
-            return False
-
-        for prop in order1:
-            prop_snaks1 = snaks1.get(prop, [])
-            prop_snaks2 = snaks2.get(prop, [])
-            if len(prop_snaks1) != len(prop_snaks2):
-                return False
-            for snak1, snak2 in zip(prop_snaks1, prop_snaks2):
-                if not is_same_snak(snak1, snak2):
-                    return False
-        return True
+        return ClaimMatching.reference_blocks_equal(reference1, reference2)
 
     def _ref_present(self, new_claim: dict, existing_claim: dict) -> bool:
-        """Check whether any new reference block is already present."""
-        new_refs = new_claim.get("references", [])
-        existing_refs = existing_claim.get("references", [])
-
-        if not new_refs:
-            return True
-
-        for new_ref in new_refs:
-            for existing_ref in existing_refs:
-                if self._reference_blocks_equal(new_ref, existing_ref):
-                    return True
-        return False
+        return ClaimMatching.ref_present(new_claim, existing_claim)
 
     def _merge_reference_blocks(
         self,
         existing_refs: list[dict],
         new_refs: list[dict],
     ) -> None:
-        """Append missing reference blocks from new_refs into existing_refs."""
-        if not new_refs:
+        ClaimMatching.merge_reference_blocks(existing_refs, new_refs)
+
+    @staticmethod
+    def _qualifiers_equal(claim1: dict, claim2: dict) -> bool:
+        return ClaimMatching.qualifiers_equal(claim1, claim2)
+
+    @staticmethod
+    def _merge_qualifiers(existing_claim: dict, new_claim: dict) -> None:
+        ClaimMatching.merge_qualifiers(existing_claim, new_claim)
+
+    def _merge_references(
+        self,
+        existing_claim: dict,
+        new_claim: dict,
+        ensure_references_list: bool = False,
+    ) -> None:
+        """Merge reference blocks from new claim into existing claim."""
+        new_refs = new_claim.get("references", [])
+        if ensure_references_list:
+            existing_refs = existing_claim.setdefault("references", [])
+        else:
+            existing_refs = existing_claim.get("references", [])
+        self._merge_reference_blocks(existing_refs, new_refs)
+
+    @staticmethod
+    def _noop_on_claim_match(
+        existing_claims: list[dict],
+        claim_index: int,
+        existing_claim: dict,
+        new_claim: dict,
+    ) -> None:
+        del existing_claims, claim_index, existing_claim, new_claim
+
+    @staticmethod
+    def _append_claim(
+        existing_claims: list[dict],
+        new_claim: dict,
+    ) -> None:
+        existing_claims.append(new_claim)
+
+    def _upsert_claim_into_property(
+        self,
+        existing_claims: list[dict],
+        new_claim: dict,
+        match_claim: ClaimMatchFn,
+        on_match: ClaimOnMatchFn,
+    ) -> None:
+        for idx, existing_claim in enumerate(existing_claims):
+            if not match_claim(new_claim, existing_claim):
+                continue
+            on_match(existing_claims, idx, existing_claim, new_claim)
+            return
+        existing_claims.append(new_claim)
+
+    def _run_claim_upsert_strategy(
+        self,
+        dataframe: pd.DataFrame,
+        mapping_rule: MappingRule,
+        context: MappingContext,
+        match_claim: ClaimMatchFn,
+        on_match: ClaimOnMatchFn | None = None,
+    ) -> None:
+        match_handler = on_match or self._noop_on_claim_match
+
+        def apply_claim(existing_claims: list[dict], new_claim: dict) -> None:
+            self._upsert_claim_into_property(
+                existing_claims=existing_claims,
+                new_claim=new_claim,
+                match_claim=match_claim,
+                on_match=match_handler,
+            )
+
+        self._run_claim_apply_strategy(
+            dataframe=dataframe,
+            mapping_rule=mapping_rule,
+            context=context,
+            apply_claim=apply_claim,
+        )
+
+    def _run_claim_apply_strategy(
+        self,
+        dataframe: pd.DataFrame,
+        mapping_rule: MappingRule,
+        context: MappingContext,
+        apply_claim: ClaimApplyFn,
+    ) -> None:
+        self._reset_working_items()
+        if dataframe.empty:
             return
 
-        for new_ref in new_refs:
-            ref_exists = any(
-                self._reference_blocks_equal(new_ref, existing_ref)
-                for existing_ref in existing_refs
-            )
-            if not ref_exists:
-                existing_refs.append(new_ref)
+        statements = self._statements_with_snak(mapping_rule)
+
+        for row, existing_item in self._iter_existing_items(dataframe, context):
+            self._set_labels_and_descriptions(existing_item, row, context.language)
+            claims_by_property = existing_item.setdefault("claims", {})
+
+            for property_id_stmt, new_claim in self._iter_built_claims_for_row(
+                row,
+                statements,
+                context,
+            ):
+                property_claims = claims_by_property.setdefault(property_id_stmt, [])
+                apply_claim(
+                    existing_claims=property_claims,
+                    new_claim=new_claim,
+                )
+
+        self._flush_working_items(new=False, context=context)
+
+    def _run_statement_property_strategy(
+        self,
+        dataframe: pd.DataFrame,
+        mapping_rule: MappingRule,
+        context: MappingContext,
+        process_statement_property: StatementPropertyFn,
+    ) -> None:
+        self._reset_working_items()
+        if dataframe.empty:
+            return
+
+        statements = self._statements_with_snak(mapping_rule)
+        for row, existing_item in self._iter_existing_items(dataframe, context):
+            self._set_labels_and_descriptions(existing_item, row, context.language)
+            claims_by_property = existing_item.setdefault("claims", {})
+
+            for statement in statements:
+                property_id_stmt, _ = context.get_property_info(statement.property)
+                if not property_id_stmt:
+                    continue
+
+                process_statement_property(
+                    row=row,
+                    claims_by_property=claims_by_property,
+                    statement=statement,
+                    property_id_stmt=property_id_stmt,
+                    context=context,
+                )
+
+        self._flush_working_items(new=False, context=context)
 
 
 class ReplaceAllStrategy(UpdateStrategy):
@@ -332,41 +458,30 @@ class ReplaceAllStrategy(UpdateStrategy):
 class AppendOrReplaceStrategy(UpdateStrategy):
     """Append or replace claims depending on existing values."""
 
+    @staticmethod
+    def _replace_claim_preserving_id(
+        existing_claims: list[dict],
+        claim_index: int,
+        existing_claim: dict,
+        new_claim: dict,
+    ) -> None:
+        if existing_claim.get("id"):
+            new_claim["id"] = existing_claim["id"]
+        existing_claims[claim_index] = new_claim
+
     def run(
         self,
         dataframe: pd.DataFrame,
         mapping_rule: MappingRule,
         context: MappingContext,
     ) -> None:
-        self._reset_working_items()
-        if dataframe.empty:
-            return
-
-        statements = self._statements_with_snak(mapping_rule)
-        for row, existing_item in self._iter_existing_items(dataframe, context):
-            self._set_labels_and_descriptions(existing_item, row, context.language)
-
-            for property_id_stmt, new_claim in self._iter_built_claims_for_row(
-                row, statements, context
-            ):
-                claims = existing_item.setdefault("claims", {})
-                if property_id_stmt in claims:
-                    existing_claims = claims[property_id_stmt]
-                    claim_found = False
-                    for idx, existing_claim in enumerate(existing_claims):
-                        if is_same_claim(new_claim, existing_claim):
-                            if existing_claim.get("id"):
-                                new_claim["id"] = existing_claim["id"]
-                            existing_claims[idx] = new_claim
-                            claim_found = True
-                            break
-
-                    if not claim_found:
-                        existing_claims.append(new_claim)
-                else:
-                    claims[property_id_stmt] = [new_claim]
-
-        self._flush_working_items(new=False, context=context)
+        self._run_claim_upsert_strategy(
+            dataframe=dataframe,
+            mapping_rule=mapping_rule,
+            context=context,
+            match_claim=is_same_claim,
+            on_match=self._replace_claim_preserving_id,
+        )
 
 
 class ForceAppendStrategy(UpdateStrategy):
@@ -378,21 +493,12 @@ class ForceAppendStrategy(UpdateStrategy):
         mapping_rule: MappingRule,
         context: MappingContext,
     ) -> None:
-        self._reset_working_items()
-        if dataframe.empty:
-            return
-
-        statements = self._statements_with_snak(mapping_rule)
-        for row, existing_item in self._iter_existing_items(dataframe, context):
-            self._set_labels_and_descriptions(existing_item, row, context.language)
-
-            for property_id_stmt, new_claim in self._iter_built_claims_for_row(
-                row, statements, context
-            ):
-                claims = existing_item.setdefault("claims", {})
-                claims.setdefault(property_id_stmt, []).append(new_claim)
-
-        self._flush_working_items(new=False, context=context)
+        self._run_claim_apply_strategy(
+            dataframe=dataframe,
+            mapping_rule=mapping_rule,
+            context=context,
+            apply_claim=self._append_claim,
+        )
 
 
 class KeepStrategy(UpdateStrategy):
@@ -404,41 +510,43 @@ class KeepStrategy(UpdateStrategy):
         mapping_rule: MappingRule,
         context: MappingContext,
     ) -> None:
-        self._reset_working_items()
         if dataframe.empty or not mapping_rule.statements:
             return
 
-        statements = self._statements_with_snak(mapping_rule)
         kept_claims = 0
         appended_claims = 0
 
-        for row, existing_item in self._iter_existing_items(dataframe, context):
-            self._set_labels_and_descriptions(existing_item, row, context.language)
+        def process_missing_properties(
+            row: pd.Series,
+            claims_by_property: dict[str, list[dict]],
+            statement: StatementDefinition,
+            property_id_stmt: str,
+            context: MappingContext,
+        ) -> None:
+            nonlocal kept_claims, appended_claims
 
-            # Ensure claims dict exists and get reference for modifications
-            current_claims = existing_item.setdefault("claims", {})
+            if claims_by_property.get(property_id_stmt):
+                kept_claims += 1
+                return
 
-            for statement in statements:
-                property_id_stmt, _ = context.get_property_info(statement.property)
-                if not property_id_stmt:
-                    continue
+            new_claim = self._build_claim_for_property(
+                statement=statement,
+                row=row,
+                context=context,
+                property_id_stmt=property_id_stmt,
+            )
+            if not new_claim:
+                return
 
-                if current_claims.get(property_id_stmt):
-                    kept_claims += 1
-                    continue
+            claims_by_property[property_id_stmt] = [new_claim]
+            appended_claims += 1
 
-                new_claim = self._build_claim_for_statement(
-                    statement,
-                    row,
-                    context,
-                )
-                if not new_claim:
-                    continue
-
-                current_claims[property_id_stmt] = [new_claim]
-                appended_claims += 1
-
-        self._flush_working_items(new=False, context=context)
+        self._run_statement_property_strategy(
+            dataframe=dataframe,
+            mapping_rule=mapping_rule,
+            context=context,
+            process_statement_property=process_missing_properties,
+        )
 
         print(
             f"KEEP action summary: kept {kept_claims} existing claims, "
@@ -464,89 +572,39 @@ class MergeRefsOrAppendStrategy(UpdateStrategy):
         Result: New claim appended (different value/qualifiers)
     """
 
-    def _qualifiers_equal(self, claim1: dict, claim2: dict) -> bool:
-        """Check if qualifiers are equal between two claims."""
-        qualifiers1 = claim1.get("qualifiers", {})
-        qualifiers2 = claim2.get("qualifiers", {})
-        
-        # Compare qualifiers-order
-        order1 = claim1.get("qualifiers-order", [])
-        order2 = claim2.get("qualifiers-order", [])
-        if set(order1) != set(order2):
-            return False
-        
-        # Compare qualifiers for each property
-        for prop in order1:
-            quals1 = qualifiers1.get(prop, [])
-            quals2 = qualifiers2.get(prop, [])
-            
-            if len(quals1) != len(quals2):
-                return False
-            
-            # Compare each qualifier snak
-            for q1, q2 in zip(quals1, quals2):
-                if not is_same_snak(q1, q2):
-                    return False
-        
-        return True
-
-    def _merge_references(self, existing_claim: dict, new_claim: dict) -> None:
-        """Merge references from new_claim into existing_claim if not present."""
-        new_refs = new_claim.get("references", [])
-        existing_refs = existing_claim.get("references", [])
-        self._merge_reference_blocks(existing_refs, new_refs)
-
     def run(
         self,
         dataframe: pd.DataFrame,
         mapping_rule: MappingRule,
         context: MappingContext,
     ) -> None:
-        self._reset_working_items()
-        if dataframe.empty:
-            return
+        self._run_claim_upsert_strategy(
+            dataframe=dataframe,
+            mapping_rule=mapping_rule,
+            context=context,
+            match_claim=self._matches_same_value_and_qualifiers,
+            on_match=self._merge_references_on_match,
+        )
 
-        statements = self._statements_with_snak(mapping_rule)
-        for row, existing_item in self._iter_existing_items(dataframe, context):
-            self._set_labels_and_descriptions(existing_item, row, context.language)
+    def _matches_same_value_and_qualifiers(
+        self,
+        new_claim: dict,
+        existing_claim: dict,
+    ) -> bool:
+        if not self._mainsnak_values_equal(new_claim, existing_claim):
+            return False
+        return self._qualifiers_equal(new_claim, existing_claim)
 
-            for property_id_stmt, new_claim in self._iter_built_claims_for_row(
-                row,
-                statements,
-                context,
-            ):
-                claims = existing_item.setdefault("claims", {})
-                if property_id_stmt in claims:
-                    existing_claims = claims[property_id_stmt]
-                    claim_found = False
-                    
-                    for existing_claim in existing_claims:
-                        # Check if mainsnak values match
-                        if not self._mainsnak_values_equal(new_claim, existing_claim):
-                            continue
-                        
-                        # Check if qualifiers match
-                        if not self._qualifiers_equal(new_claim, existing_claim):
-                            continue
-                        
-                        # Claim with same value and qualifiers found
-                        claim_found = True
-                        
-                        # Check if references are already present
-                        if not self._ref_present(new_claim, existing_claim):
-                            # Merge references into existing claim
-                            self._merge_references(existing_claim, new_claim)
-                        
-                        # Keep existing claim (don't replace it)
-                        break
-
-                    # If claim doesn't exist, append it
-                    if not claim_found:
-                        existing_claims.append(new_claim)
-                else:
-                    claims[property_id_stmt] = [new_claim]
-
-        self._flush_working_items(new=False, context=context)
+    def _merge_references_on_match(
+        self,
+        existing_claims: list[dict],
+        claim_index: int,
+        existing_claim: dict,
+        new_claim: dict,
+    ) -> None:
+        del existing_claims, claim_index
+        if not self._ref_present(new_claim, existing_claim):
+            self._merge_references(existing_claim, new_claim)
 
 
 class MergeQualifiersStrategy(UpdateStrategy):
@@ -572,122 +630,35 @@ class MergeQualifiersStrategy(UpdateStrategy):
             qualifiers: año=2020,2021, identificador género=mujer
     """
 
-    def _qualifier_snak_exists(
-        self, qualifier_snak: dict, qualifiers_list: list[dict]
-    ) -> bool:
-        """Check if a qualifier snak already exists in a list."""
-        return any(is_same_snak(qualifier_snak, existing) 
-                   for existing in qualifiers_list)
-
-    def _merge_qualifiers(
-        self, existing_claim: dict, new_claim: dict
-    ) -> None:
-        """Merge qualifiers from new_claim into existing_claim.
-        
-        This method merges qualifier values by adding new qualifier snaks
-        to existing lists, preserving all existing qualifiers. It does NOT
-        replace any existing qualifiers.
-        """
-        new_qualifiers = new_claim.get("qualifiers", {})
-        if not new_qualifiers:
-            return
-        
-        # Ensure existing_claim has qualifiers structure
-        if "qualifiers" not in existing_claim:
-            existing_claim["qualifiers"] = {}
-        existing_qualifiers = existing_claim["qualifiers"]
-        
-        if "qualifiers-order" not in existing_claim:
-            existing_claim["qualifiers-order"] = []
-        existing_order = existing_claim["qualifiers-order"]
-        
-        new_order = new_claim.get("qualifiers-order", [])
-        
-        # Merge qualifiers for each property in the new claim
-        for prop in new_order:
-            new_prop_qualifiers = new_qualifiers.get(prop, [])
-            if not new_prop_qualifiers:
-                continue
-            
-            # Get the existing list for this qualifier property, or create new
-            if prop in existing_qualifiers:
-                # Use existing list - we'll append to it
-                existing_prop_qualifiers = existing_qualifiers[prop]
-            else:
-                # Create new list for this property
-                existing_prop_qualifiers = []
-                existing_qualifiers[prop] = existing_prop_qualifiers
-            
-            # Add qualifiers that don't already exist (preserve existing)
-            for new_qual in new_prop_qualifiers:
-                if not self._qualifier_snak_exists(
-                    new_qual, existing_prop_qualifiers
-                ):
-                    existing_prop_qualifiers.append(new_qual)
-            
-            # Ensure property is in qualifiers-order
-            if prop not in existing_order:
-                existing_order.append(prop)
-
-    def _merge_references(
-        self, existing_claim: dict, new_claim: dict
-    ) -> None:
-        """Merge references from new_claim into existing_claim if not present."""
-        new_refs = new_claim.get("references", [])
-        existing_refs = existing_claim.setdefault("references", [])
-        self._merge_reference_blocks(existing_refs, new_refs)
-
     def run(
         self,
         dataframe: pd.DataFrame,
         mapping_rule: MappingRule,
         context: MappingContext,
     ) -> None:
-        self._reset_working_items()
-        if dataframe.empty:
-            return
+        self._run_claim_upsert_strategy(
+            dataframe=dataframe,
+            mapping_rule=mapping_rule,
+            context=context,
+            match_claim=self._mainsnak_values_equal,
+            on_match=self._merge_qualifiers_and_references_on_match,
+        )
 
-        statements = self._statements_with_snak(mapping_rule)
-        for row, existing_item in self._iter_existing_items(dataframe, context):
-            self._set_labels_and_descriptions(existing_item, row, context.language)
-
-            for property_id_stmt, new_claim in self._iter_built_claims_for_row(
-                row,
-                statements,
-                context,
-            ):
-                claims = existing_item.setdefault("claims", {})
-                if property_id_stmt in claims:
-                    existing_claims = claims[property_id_stmt]
-                    claim_found = False
-                    
-                    for existing_claim in existing_claims:
-                        # Check if mainsnak values match
-                        if not self._mainsnak_values_equal(
-                            new_claim, existing_claim
-                        ):
-                            continue
-                        
-                        # Claim with same value found - merge qualifiers
-                        claim_found = True
-                        
-                        # Merge qualifiers from new claim
-                        self._merge_qualifiers(existing_claim, new_claim)
-                        
-                        # Merge references if not already present
-                        if not self._ref_present(new_claim, existing_claim):
-                            self._merge_references(existing_claim, new_claim)
-                        
-                        # Keep existing claim (don't replace it)
-                        break
-
-                    # If claim doesn't exist, append it
-                    if not claim_found:
-                        existing_claims.append(new_claim)
-                else:
-                    claims[property_id_stmt] = [new_claim]
-
-        self._flush_working_items(new=False, context=context)
+    def _merge_qualifiers_and_references_on_match(
+        self,
+        existing_claims: list[dict],
+        claim_index: int,
+        existing_claim: dict,
+        new_claim: dict,
+    ) -> None:
+        del existing_claims, claim_index
+        self._merge_qualifiers(existing_claim, new_claim)
+        if not self._ref_present(new_claim, existing_claim):
+            self._merge_references(
+                existing_claim,
+                new_claim,
+                ensure_references_list=True,
+            )
 
 
 class UpdateStrategyFactory:

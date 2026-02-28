@@ -20,6 +20,11 @@ from .pipeline import (
     MappingContext,
     ValueResolver,
     ClaimBuilder,
+    ItemSearchService,
+    ChunkSearchResult,
+    ChunkPartition,
+    ChunkActionCounts,
+    ChunkExecutionConfig,
     UpdateStrategy,
     UpdateStrategyFactory,
     CreateItemsStep,
@@ -35,6 +40,7 @@ class MappingProcessor:
         self._chunk_size = 1000
         self.value_resolver = ValueResolver()
         self.claim_builder = ClaimBuilder(self.value_resolver)
+        self.item_search_service = ItemSearchService()
         self.creator = CreateItemsStep(
             claim_builder=self.claim_builder,
         )
@@ -95,14 +101,19 @@ class MappingProcessor:
         )
 
     @staticmethod
+    def _is_missing_value(value: object) -> bool:
+        if value is None:
+            return True
+        try:
+            return bool(pd.isna(value))  # type: ignore[arg-type]
+        except Exception:
+            return False
+
+    @staticmethod
     def _clean_value(value: object) -> object | None:
         """Normalize scalar values from a dataframe row (trim strings, drop NaN)."""
-        try:
-            if value is None or pd.isna(value):  # type: ignore[attr-defined]
-                return None
-        except Exception:
-            if value is None:
-                return None
+        if MappingProcessor._is_missing_value(value):
+            return None
 
         if isinstance(value, str):
             value = value.strip()
@@ -177,23 +188,58 @@ class MappingProcessor:
         columns.update(self.value_resolver.extract_columns(value))
         return columns
 
+    def _iter_statement_tree(
+        self,
+        statements: list[object] | None,
+    ) -> Iterator[object]:
+        if not statements:
+            return
+
+        stack: list[object] = list(reversed(statements))
+        while stack:
+            statement = stack.pop()
+            yield statement
+
+            references = getattr(statement, "references", None) or []
+            qualifiers = getattr(statement, "qualifiers", None) or []
+            stack.extend(reversed(references))
+            stack.extend(reversed(qualifiers))
+
     def _collect_statement_input_columns(
         self,
         mapping_rule: MappingRule,
     ) -> set[str]:
         columns: set[str] = set()
-        if not mapping_rule.statements:
-            return columns
-
-        for statement in mapping_rule.statements:
+        for statement in self._iter_statement_tree(mapping_rule.statements):
             columns.update(self._collect_columns_from_statement(statement))
-            if statement.qualifiers:
-                for qualifier in statement.qualifiers:
-                    columns.update(self._collect_columns_from_statement(qualifier))
-            if statement.references:
-                for reference in statement.references:
-                    columns.update(self._collect_columns_from_statement(reference))
         return columns
+
+    def _strip_string_columns(
+        self,
+        dataframe: pd.DataFrame,
+    ) -> None:
+        string_columns = dataframe.select_dtypes(include=["object", "string"]).columns
+        for column in string_columns:
+            dataframe[column] = dataframe[column].where(
+                dataframe[column].isna(),
+                dataframe[column].astype(str).str.strip(),
+            )
+
+    def _critical_columns_for_mapping(
+        self,
+        mapping_rule: MappingRule,
+    ) -> set[str]:
+        item_def = mapping_rule.item
+        critical_columns: set[str] = set()
+        critical_columns.update(self._collect_template_or_plain_column(item_def.label))
+        if item_def.snak and item_def.snak.value:
+            critical_columns.update(
+                self._collect_template_or_plain_column(item_def.snak.value)
+            )
+        critical_columns.update(
+            self._collect_template_or_plain_column(item_def.description)
+        )
+        return critical_columns
 
     def _filter_dataframe(
         self,
@@ -203,50 +249,46 @@ class MappingProcessor:
         required_columns = self._required_columns(mapping_rule)
         selected_columns = [col for col in required_columns if col in dataframe.columns]
         filtered = dataframe[selected_columns].copy()
+        self._strip_string_columns(filtered)
 
-        str_cols = filtered.select_dtypes(include=["object", "string"]).columns
-        for col in str_cols:
-            filtered[col] = filtered[col].where(
-                filtered[col].isna(), filtered[col].astype(str).str.strip()
-            )
-
-        # Critical columns: those needed to resolve label and search key
-        critical_columns: set[str] = set()
-        critical_columns.update(self._extract_template_columns(mapping_rule.item.label))
-        if (
-            not critical_columns
-            and mapping_rule.item.label
-            and mapping_rule.item.label in filtered.columns
-        ):
-            critical_columns.add(mapping_rule.item.label)
-
-        # SnakMatcher columns (for snak-based search)
-        if mapping_rule.item.snak and mapping_rule.item.snak.value:
-            stmt_cols = self._extract_template_columns(
-                mapping_rule.item.snak.value
-            )
-            if (
-                not stmt_cols
-                and mapping_rule.item.snak.value in filtered.columns
-            ):
-                stmt_cols.add(mapping_rule.item.snak.value)
-            critical_columns.update(stmt_cols)
-
-        # Description columns (for description-based search)
-        if mapping_rule.item.description:
-            desc_cols = self._extract_template_columns(mapping_rule.item.description)
-            if (
-                not desc_cols
-                and mapping_rule.item.description in filtered.columns
-            ):
-                desc_cols.add(mapping_rule.item.description)
-            critical_columns.update(desc_cols)
+        critical_columns = self._critical_columns_for_mapping(mapping_rule)
 
         subset = [col for col in critical_columns if col in filtered.columns]
         if subset:
             filtered = filtered.dropna(subset=subset)
 
         return filtered.drop_duplicates()
+
+    def _add_rendered_column(
+        self,
+        dataframe: pd.DataFrame,
+        column_name: str,
+        template: str,
+    ) -> None:
+        dataframe[column_name] = dataframe.apply(
+            lambda row: self._render_value(template, row),
+            axis=1,
+        )
+
+    @staticmethod
+    def _duplicate_key_spec(
+        search_mode: ItemSearchMode,
+    ) -> tuple[list[str], str]:
+        specs: dict[ItemSearchMode, tuple[list[str], str]] = {
+            ItemSearchMode.LABEL: (
+                ["__label"],
+                "Duplicate labels found in data:",
+            ),
+            ItemSearchMode.LABEL_DESCRIPTION: (
+                ["__label", "__description"],
+                "Duplicate label+description pairs found in data:",
+            ),
+            ItemSearchMode.LABEL_SNAK: (
+                ["__label", "__snak_value"],
+                "Duplicate label+snak pairs found in data:",
+            ),
+        }
+        return specs[search_mode]
 
     def _prepare_item_fields(
         self,
@@ -264,58 +306,43 @@ class MappingProcessor:
         Duplicate search keys are only allowed when explicitly enabled
         (used for update-only append-style mappings).
         """
-        df = dataframe.copy()
         search_mode = mapping_rule.item.search_mode
 
-        # Always add label
-        df["__label"] = df.apply(
-            lambda row: self._render_value(mapping_rule.item.label, row), axis=1
-        )
+        def _build_render_specs() -> list[tuple[str, str | None]]:
+            specs: list[tuple[str, str | None]] = [
+                ("__label", mapping_rule.item.label),
+            ]
 
-        # Add search-mode-specific columns
-        if search_mode == ItemSearchMode.LABEL_SNAK:
-            df["__snak_value"] = df.apply(
-                lambda row: self._render_value(
-                    mapping_rule.item.snak.value, row
-                ),
-                axis=1,
-            )
-        elif search_mode == ItemSearchMode.LABEL_DESCRIPTION:
-            df["__description"] = df.apply(
-                lambda row: self._render_value(mapping_rule.item.description, row),
-                axis=1,
-            )
+            if search_mode == ItemSearchMode.LABEL_SNAK and mapping_rule.item.snak:
+                specs.append(("__snak_value", mapping_rule.item.snak.value))
+            elif (
+                search_mode == ItemSearchMode.LABEL_DESCRIPTION
+                and mapping_rule.item.description
+            ):
+                specs.append(("__description", mapping_rule.item.description))
 
-        if mapping_rule.label:
-            df["__new_label"] = df.apply(
-                lambda row: self._render_value(mapping_rule.label, row),
-                axis=1,
-            )
-        if mapping_rule.description:
-            df["__new_description"] = df.apply(
-                lambda row: self._render_value(mapping_rule.description, row),
-                axis=1,
-            )
+            for column_name, template in (
+                ("__new_label", mapping_rule.label),
+                ("__new_description", mapping_rule.description),
+            ):
+                if template:
+                    specs.append((column_name, template))
 
-        # Drop rows with missing required search fields
-        # Raise error if there are duplicated search columns (when required)
-        if allow_duplicate_search_keys:
-            return df
+            return specs
 
-        match search_mode:
-            case ItemSearchMode.LABEL:
-                duplicated = df.duplicated(subset=["__label"])
-                if duplicated.any():
-                    raise ValueError(f"Duplicate labels found in data:\n {df[duplicated].head(10)}")
-            case ItemSearchMode.LABEL_DESCRIPTION:
-                duplicated = df.duplicated(subset=["__label", "__description"])
-                if duplicated.any():
-                    raise ValueError(f"Duplicate label+description pairs found in data:\n {df[duplicated].head(10)}")
-            case ItemSearchMode.LABEL_SNAK:
-                duplicated = df.duplicated(subset=["__label", "__snak_value"])          
-                if duplicated.any():        
-                    raise ValueError(f"Duplicate label+snak pairs found in data:\n {df[duplicated].head(10)}")
+        def _validate_duplicate_search_keys(working_df: pd.DataFrame) -> None:
+            if allow_duplicate_search_keys:
+                return
 
+            subset, error_message = self._duplicate_key_spec(search_mode)
+            duplicated = working_df.duplicated(subset=subset)
+            if duplicated.any():
+                raise ValueError(f"{error_message}\n {working_df[duplicated].head(10)}")
+
+        df = dataframe.copy()
+        for column_name, template in _build_render_specs():
+            self._add_rendered_column(df, column_name, template)
+        _validate_duplicate_search_keys(df)
         return df
 
     def _collect_item_lookups(
@@ -328,39 +355,26 @@ class MappingProcessor:
         label_only: set[str] = set()
         unique_keys_by_property: dict[str, set[tuple[str, str]]] = {}
 
-        def process_statement(statement):
+        for statement in self._iter_statement_tree(statements):
             datatype = context.get_property_datatype(statement.property)
-            if datatype == "wikibase-item":
-                l_only, u_keys = self.value_resolver.extract_item_lookups(
-                    statement.value, dataframe
-                )
-                label_only.update(l_only)
-                for lbl, prop_label, val in u_keys:
-                    if not prop_label or val is None:
-                        continue
-                    unique_keys_by_property.setdefault(prop_label, set()).add(
-                        (lbl, val)
-                    )
-            if statement.qualifiers:
-                for qualifier in statement.qualifiers:
-                    process_statement(qualifier)
-            if statement.references:
-                for reference in statement.references:
-                    process_statement(reference)
+            if datatype != "wikibase-item":
+                continue
 
-        for stmt in statements:
-            process_statement(stmt)
+            l_only, u_keys = self.value_resolver.extract_item_lookups(
+                statement.value, dataframe
+            )
+            label_only.update(l_only)
+            for lbl, prop_label, val in u_keys:
+                if not prop_label or val is None:
+                    continue
+                unique_keys_by_property.setdefault(prop_label, set()).add((lbl, val))
 
         return label_only, unique_keys_by_property
 
     @staticmethod
     def _normalize_optional_value(value: object) -> object | None:
-        try:
-            if pd.isna(value):  # type: ignore[attr-defined]
-                return None
-        except Exception:
-            if value is None:
-                return None
+        if MappingProcessor._is_missing_value(value):
+            return None
         return value
 
     def _build_row_key(
@@ -493,13 +507,14 @@ class MappingProcessor:
     @staticmethod
     def _split_chunk_rows(
         chunk: pd.DataFrame,
-        found_df: pd.DataFrame,
-        merge_columns: list[str],
+        search_result: ChunkSearchResult,
         include_existing: bool,
         include_new: bool,
-    ) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    ) -> ChunkPartition:
         df_existing: pd.DataFrame | None = None
         df_new: pd.DataFrame | None = None
+        found_df = search_result.found
+        merge_columns = search_result.merge_columns
 
         if include_existing:
             df_existing = chunk.merge(
@@ -523,36 +538,50 @@ class MappingProcessor:
                     .drop(columns=["_merge"])
                 )
 
-        return df_existing, df_new
+        return ChunkPartition(existing=df_existing, new=df_new)
 
     def _apply_chunk_actions(
         self,
-        df_new: pd.DataFrame | None,
-        df_existing: pd.DataFrame | None,
+        partition: ChunkPartition,
         mapping: MappingRule,
         context: MappingContext,
         create_enabled: bool,
-    ) -> tuple[int, int]:
+    ) -> ChunkActionCounts:
+        def _count_rows(dataframe: pd.DataFrame | None) -> int:
+            if dataframe is None or dataframe.empty:
+                return 0
+            return len(dataframe)
+
+        def _count_updated_rows(dataframe: pd.DataFrame) -> int:
+            if "__qid" not in dataframe.columns:
+                return len(dataframe)
+            return int(dataframe["__qid"].nunique())
+
+        df_new = partition.new
+        df_existing = partition.existing
+        new_rows = _count_rows(df_new)
+        existing_rows = _count_rows(df_existing)
+
         created_count = 0
+        if new_rows:
+            if create_enabled and df_new is not None:
+                self.creator.run(df_new, mapping, context)
+                created_count = new_rows
+            elif not create_enabled:
+                print(
+                    f"[V2] Skipping creation for {new_rows} rows "
+                    f"(create disabled for mapping: {mapping.item.label})"
+                )
+
         updated_count = 0
-
-        if create_enabled and df_new is not None and not df_new.empty:
-            self.creator.run(df_new, mapping, context)
-            created_count += len(df_new)
-        elif not create_enabled and df_new is not None and not df_new.empty:
-            print(
-                f"[V2] Skipping creation for {len(df_new)} rows "
-                f"(create disabled for mapping: {mapping.item.label})"
-            )
-
-        if self.updater and df_existing is not None and not df_existing.empty:
+        if existing_rows and self.updater and df_existing is not None:
             self.updater.run(df_existing, mapping, context)
-            if "__qid" in df_existing.columns:
-                updated_count += df_existing["__qid"].nunique()
-            else:
-                updated_count += len(df_existing)
+            updated_count = _count_updated_rows(df_existing)
 
-        return created_count, updated_count
+        return ChunkActionCounts(
+            created=created_count,
+            updated=updated_count,
+        )
 
     def _resolve_snak_search_info(
         self,
@@ -572,6 +601,93 @@ class MappingProcessor:
         if not snak_property_id:
             raise ValueError(f"Statement property not found: {stmt.property}")
         return snak_property_id, snak_datatype
+
+    def _execute_chunk_stage(
+        self,
+        chunk: pd.DataFrame,
+        mapping: MappingRule,
+        context: MappingContext,
+        config: ChunkExecutionConfig,
+    ) -> ChunkActionCounts:
+        search_result = self._search_items_in_chunk(
+            chunk=chunk,
+            search_mode=config.search_mode,
+            context=context,
+            snak_property_id=config.snak_property_id,
+            snak_datatype=config.snak_datatype,
+            allow_ambiguous=config.allow_ambiguous,
+        )
+        partition = self._split_chunk_rows(
+            chunk=chunk,
+            search_result=search_result,
+            include_existing=config.include_existing,
+            include_new=config.create_enabled,
+        )
+        return self._apply_chunk_actions(
+            partition=partition,
+            mapping=mapping,
+            context=context,
+            create_enabled=config.create_enabled,
+        )
+
+    def _prepare_dataframe_stage(
+        self,
+        dataframe: pd.DataFrame,
+        mapping: MappingRule,
+        context: MappingContext,
+        search_mode: ItemSearchMode,
+        allow_duplicates: bool,
+        seen_filtered_rows: set[tuple[object, ...]],
+        seen_search_keys: set[object],
+    ) -> pd.DataFrame | None:
+        filtered_df = self._filter_dataframe(dataframe, mapping)
+        filtered_df = self._drop_seen_filtered_rows(
+            filtered_df,
+            seen_filtered_rows,
+        )
+        if filtered_df.empty:
+            return None
+
+        prepared_df = self._prepare_item_fields(
+            filtered_df,
+            mapping,
+            allow_duplicates,
+        )
+        if prepared_df.empty:
+            return None
+
+        self._ensure_unique_search_keys(
+            prepared_df,
+            search_mode,
+            allow_duplicates,
+            seen_search_keys,
+        )
+        self._prime_value_lookup_caches(
+            prepared_df,
+            mapping,
+            context,
+            allow_duplicates,
+        )
+        return prepared_df
+
+    def _process_prepared_dataframe_chunks(
+        self,
+        prepared_df: pd.DataFrame,
+        mapping: MappingRule,
+        context: MappingContext,
+        config: ChunkExecutionConfig,
+    ) -> ChunkActionCounts:
+        counts = ChunkActionCounts()
+        for chunk in self._iter_subchunks(prepared_df):
+            chunk_counts = self._execute_chunk_stage(
+                chunk=chunk,
+                mapping=mapping,
+                context=context,
+                config=config,
+            )
+            counts.created += chunk_counts.created
+            counts.updated += chunk_counts.updated
+        return counts
 
     def _process_item_mapping(
         self,
@@ -600,6 +716,14 @@ class MappingProcessor:
             search_mode,
             context,
         )
+        chunk_config = ChunkExecutionConfig(
+            search_mode=search_mode,
+            snak_property_id=snak_property_id,
+            snak_datatype=snak_datatype,
+            allow_ambiguous=allow_duplicates,
+            include_existing=bool(self.updater),
+            create_enabled=create_enabled,
+        )
 
         seen_filtered_rows: set[tuple[object, ...]] = set()
         seen_search_keys: set[object] = set()
@@ -609,64 +733,26 @@ class MappingProcessor:
         reader = self._load_dataframe_chunks(csv_config, mapping_config)
         try:
             for dataframe in reader:
-                filtered_df = self._filter_dataframe(dataframe, mapping)
-                filtered_df = self._drop_seen_filtered_rows(
-                    filtered_df,
-                    seen_filtered_rows,
+                prepared_df = self._prepare_dataframe_stage(
+                    dataframe=dataframe,
+                    mapping=mapping,
+                    context=context,
+                    search_mode=search_mode,
+                    allow_duplicates=allow_duplicates,
+                    seen_filtered_rows=seen_filtered_rows,
+                    seen_search_keys=seen_search_keys,
                 )
-
-                if filtered_df.empty:
+                if prepared_df is None:
                     continue
 
-                prepared_df = self._prepare_item_fields(
-                    filtered_df,
-                    mapping,
-                    allow_duplicates,
-                )
-
-                if prepared_df.empty:
-                    continue
-
-                self._ensure_unique_search_keys(
-                    prepared_df,
-                    search_mode,
-                    allow_duplicates,
-                    seen_search_keys,
-                )
-                self._prime_value_lookup_caches(
+                chunk_counts = self._process_prepared_dataframe_chunks(
                     prepared_df,
                     mapping,
                     context,
-                    allow_duplicates,
+                    chunk_config,
                 )
-
-                for chunk in self._iter_subchunks(prepared_df):
-
-                    # Process chunk based on search mode
-                    found_df, merge_columns = self._search_items_in_chunk(
-                        chunk=chunk,
-                        search_mode=search_mode,
-                        context=context,
-                        snak_property_id=snak_property_id,
-                        snak_datatype=snak_datatype,
-                        allow_ambiguous=allow_duplicates,
-                    )
-                    df_existing, df_new = self._split_chunk_rows(
-                        chunk=chunk,
-                        found_df=found_df,
-                        merge_columns=merge_columns,
-                        include_existing=bool(self.updater),
-                        include_new=create_enabled,
-                    )
-                    created_inc, updated_inc = self._apply_chunk_actions(
-                        df_new=df_new,
-                        df_existing=df_existing,
-                        mapping=mapping,
-                        context=context,
-                        create_enabled=create_enabled,
-                    )
-                    created_count += created_inc
-                    updated_count += updated_inc
+                created_count += chunk_counts.created
+                updated_count += chunk_counts.updated
         finally:
             reader.close()
         return created_count, updated_count
@@ -679,183 +765,40 @@ class MappingProcessor:
         snak_property_id: str | None = None,
         snak_datatype: str | None = None,
         allow_ambiguous: bool = False,
-    ) -> tuple[pd.DataFrame, list[str]]:
+    ) -> ChunkSearchResult:
         """Search for existing items based on the search mode.
 
         Returns:
-            Tuple of (found_df with __qid column, list of merge columns).
+            ChunkSearchResult with found rows and merge columns.
         """
-        if search_mode == ItemSearchMode.LABEL:
-            return self._search_by_label(chunk, context, allow_ambiguous)
-        elif search_mode == ItemSearchMode.LABEL_DESCRIPTION:
-            return self._search_by_label_and_description(chunk, context)
-        elif search_mode == ItemSearchMode.LABEL_SNAK:
-            return self._search_by_label_and_snak(
-                chunk, context, snak_property_id, snak_datatype, allow_ambiguous
-            )
-        else:
-            raise ValueError(f"Unknown search mode: {search_mode}")
-
-    def _cache_items_for_qids(
-        self,
-        qids: list[str],
-        context: MappingContext,
-    ) -> None:
-        """Hydrate and cache full items only when update logic requires them."""
-        if not qids:
-            return
-
-        unique_qids = list(dict.fromkeys(qids))
-        missing_qids = [
-            qid for qid in unique_qids
-            if context.get_item(qid) is None
-        ]
-        if not missing_qids:
-            return
-
-        items_by_qid = context.item_searcher.find_items_by_qids(
-            missing_qids,
-            language=context.language,
-        )
-        for item in items_by_qid.values():
-            context.cache_item(item)
-
-    def _search_by_label(
-        self,
-        chunk: pd.DataFrame,
-        context: MappingContext,
-        allow_ambiguous: bool = False,
-    ) -> tuple[pd.DataFrame, list[str]]:
-        """Search items by label only."""
-        merge_columns = ["__label"]
-
-        labels = chunk["__label"].dropna().unique().tolist()
-        context.ensure_qids_for_labels(labels)
-
-        qids_found = context.item_searcher.find_qids_by_labels(
-            labels,
+        return self.item_search_service.search_items_in_chunk(
+            chunk=chunk,
+            search_mode=search_mode,
+            context=context,
+            snak_property_id=snak_property_id,
+            snak_datatype=snak_datatype,
             allow_ambiguous=allow_ambiguous,
+            hydrate_items=bool(self.updater),
         )
 
-        found_records = []
-        qids_to_hydrate: list[str] = []
-        for label, qid in qids_found.items():
-            if qid:
-                found_records.append({"__label": label, "__qid": qid})
-                qids_to_hydrate.append(qid)
-
-        if self.updater and qids_to_hydrate:
-            self._cache_items_for_qids(list(dict.fromkeys(qids_to_hydrate)), context)
-
-        if found_records:
-            found_df = pd.DataFrame(found_records)
-        else:
-            found_df = pd.DataFrame(columns=["__label", "__qid"])
-
-        return found_df, merge_columns
-
-    def _search_by_label_and_description(
-        self,
-        chunk: pd.DataFrame,
-        context: MappingContext,
-    ) -> tuple[pd.DataFrame, list[str]]:
-        """Search items by label and description."""
-        merge_columns = ["__label", "__description"]
-
-        pairs = list(
-            chunk[merge_columns].dropna().itertuples(index=False, name=None)
-        )
-        context.ensure_qids_for_labels_and_descriptions(pairs)
-
-        qids_found = context.item_searcher.find_qids_by_labels_and_descriptions(
-            pairs, language=context.language
-        )
-
-        found_records = []
-        qids_to_hydrate: list[str] = []
-        for (label, desc), qid in qids_found.items():
-            if qid:
-                found_records.append({
-                    "__label": label,
-                    "__description": desc,
-                    "__qid": qid,
-                })
-                qids_to_hydrate.append(qid)
-
-        if self.updater and qids_to_hydrate:
-            self._cache_items_for_qids(list(dict.fromkeys(qids_to_hydrate)), context)
-
-        if found_records:
-            found_df = pd.DataFrame(found_records)
-        else:
-            found_df = pd.DataFrame(columns=["__label", "__description", "__qid"])
-
-        return found_df, merge_columns
-
-    def _search_by_label_and_snak(
-        self,
-        chunk: pd.DataFrame,
-        context: MappingContext,
-        property_id: str | None,
-        datatype: str | None,
-        allow_ambiguous: bool = False,
-    ) -> tuple[pd.DataFrame, list[str]]:
-        """Search items by label and property-value (snak)."""
-        merge_columns = ["__label", "__snak_value"]
-
-        keys = list(
-            chunk[merge_columns].dropna().itertuples(index=False, name=None)
-        )
-        context.ensure_qids_for_snaks(
-            keys,
-            property_id,
-            datatype,
-            allow_ambiguous=allow_ambiguous,
-        )
-
-        qids_found = context.get_qids_for_snaks_from_cache(
-            keys,
-            property_id,
-            datatype,
-        )
-
-        found_records = []
-        qids_to_hydrate: list[str] = []
-        for (label, snak_value), qid in qids_found.items():
-            if qid:
-                found_records.append({
-                    "__label": label,
-                    "__snak_value": snak_value,
-                    "__qid": qid,
-                })
-                qids_to_hydrate.append(qid)
-
-        if self.updater and qids_to_hydrate:
-            self._cache_items_for_qids(list(dict.fromkeys(qids_to_hydrate)), context)
-
-        if found_records:
-            found_df = pd.DataFrame(found_records)
-        else:
-            found_df = pd.DataFrame(columns=["__label", "__snak_value", "__qid"])
-
-        return found_df, merge_columns
-
-    def process(self, mapping_path: str) -> None:
-        mapping_config = self._load_mapping_config(mapping_path)
-        if mapping_config.chunk_size:
-            self.chunk_size = mapping_config.chunk_size
-        context = MappingContext(language=mapping_config.language)
-
-        start_time = time.perf_counter()
+    @staticmethod
+    def _get_last_item_eid() -> int | None:
         db_connection = DBConnection()
-        start_items = db_connection.get_last_eid("wikibase-item")
-        db_connection.conn.close()
+        try:
+            return db_connection.get_last_eid("wikibase-item")
+        finally:
+            db_connection.conn.close()
+
+    def _process_all_mappings(
+        self,
+        mapping_config: MappingConfig,
+        context: MappingContext,
+    ) -> tuple[int, int]:
         total_created = 0
         total_updated = 0
 
         for csv_config in mapping_config.csv_files:
             for mapping in csv_config.mappings:
-
                 print(f"[V2] Processing item mapping: {mapping.item.label}")
                 create_enabled, resolved_action = self._resolve_actions(
                     mapping,
@@ -878,24 +821,46 @@ class MappingProcessor:
                 total_created += created
                 total_updated += updated
 
-        end_time = time.perf_counter()
-        
-        db_connection = DBConnection()
-        end_items = db_connection.get_last_eid("wikibase-item")
-        db_connection.conn.close()
-        created_delta = None
-        if start_items is not None and end_items is not None:
-            created_delta = end_items - start_items
+        return total_created, total_updated
 
-        elapsed = end_time - start_time
+    def _log_run_metrics(
+        self,
+        start_time: float,
+        total_created: int,
+        total_updated: int,
+        start_items: int | None,
+        end_items: int | None,
+    ) -> None:
+        elapsed = time.perf_counter() - start_time
         metric_lines = [
             f"[Metrics] Runtime: {elapsed:.2f}s | "
             f"created (rows): {total_created} | "
             f"updated (items): {total_updated}"
         ]
-        if created_delta is not None:
+        if start_items is not None and end_items is not None:
+            created_delta = end_items - start_items
             metric_lines.append(
                 f"[Metrics] wikibase-item id delta: {created_delta} "
                 f"(start={start_items}, end={end_items})"
             )
         self._log_metrics(metric_lines)
+
+    def process(self, mapping_path: str) -> None:
+        mapping_config = self._load_mapping_config(mapping_path)
+        if mapping_config.chunk_size:
+            self.chunk_size = mapping_config.chunk_size
+        context = MappingContext(language=mapping_config.language)
+
+        start_time, start_items = time.perf_counter(), self._get_last_item_eid()
+        total_created, total_updated = self._process_all_mappings(
+            mapping_config=mapping_config,
+            context=context,
+        )
+        end_items = self._get_last_item_eid()
+        self._log_run_metrics(
+            start_time=start_time,
+            total_created=total_created,
+            total_updated=total_updated,
+            start_items=start_items,
+            end_items=end_items,
+        )
