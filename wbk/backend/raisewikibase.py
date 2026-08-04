@@ -687,6 +687,131 @@ class RaiseWikibaseBackend(BackendStrategy):
 
         return items_by_qid
 
+    def find_qids_by_labels(
+        self,
+        labels: List[str],
+        allow_ambiguous: bool = False,
+    ) -> Dict[str, Optional[str]]:
+        """Find QIDs by label without loading item JSON."""
+        if not labels:
+            return {}
+
+        normalized = [
+            self._normalize_label(lbl) for lbl in labels
+            if self._normalize_label(lbl)
+        ]
+        if not normalized:
+            return {}
+
+        normalized = list(dict.fromkeys(normalized))
+        with self._db_cursor() as cursor:
+            rows = self._bulk_find_label_qid_rows_db(
+                cursor, [self._escape_label(lbl) for lbl in normalized]
+            )
+
+        qids_by_label: Dict[str, List[str]] = {}
+        for label_text, item_qid in rows:
+            if item_qid:
+                qids_by_label.setdefault(label_text, []).append(item_qid)
+
+        results: Dict[str, Optional[str]] = {}
+        for label in normalized:
+            qids = qids_by_label.get(label, [])
+            if len(qids) > 1 and not allow_ambiguous:
+                raise ValueError(
+                    f"Ambiguous match: Multiple items ({qids}) have the label "
+                    f"'{label}'. Use description or statement to disambiguate."
+                )
+            results[label] = qids[0] if qids else None
+        return results
+
+    def find_qids_by_labels_and_descriptions(
+        self,
+        pairs: List[Tuple[str, str]],
+        language: str = "en",
+    ) -> Dict[Tuple[str, str], Optional[str]]:
+        """Find QIDs for label+description pairs without loading item JSON."""
+        if not pairs:
+            return {}
+
+        normalized_pairs: List[Tuple[str, str]] = []
+        for label, desc in pairs:
+            norm_label = self._normalize_label(label)
+            norm_desc = self._normalize_label(desc)
+            if norm_label and norm_desc:
+                normalized_pairs.append((norm_label, norm_desc))
+
+        if not normalized_pairs:
+            return {}
+
+        return self._find_qids_by_label_and_description(normalized_pairs)
+
+    def find_qids_by_label_and_snak(
+        self,
+        keys: List[Tuple[str, Optional[str]]],
+        property_id: str,
+        property_datatype: Optional[str] = None,
+        language: str = "en",
+        allow_ambiguous: bool = False,
+    ) -> Dict[Tuple[str, Optional[str]], Optional[str]]:
+        """Find QIDs by label+snak without building full item entities."""
+        if not keys:
+            return {}
+
+        normalized_keys: List[Tuple[str, str]] = []
+        for label, value in keys:
+            norm_label = self._normalize_label(label)
+            norm_value = self._normalize_unique_value(value, property_datatype)
+            if norm_label and norm_value:
+                normalized_keys.append((norm_label, norm_value))
+
+        if not normalized_keys:
+            return {}
+
+        label_set = list(dict.fromkeys(label for label, _ in normalized_keys))
+        with self._db_cursor() as cursor:
+            rows = self._fetch_items_with_data(
+                cursor, label_set, language=language
+            )
+
+        results: Dict[Tuple[str, Optional[str]], Optional[str]] = {}
+        lookup: Dict[str, List[str]] = {}
+        for label, value in normalized_keys:
+            lookup.setdefault(label, []).append(value)
+
+        matches_by_key: Dict[Tuple[str, str], List[str]] = {}
+        for label_text, item_qid, item_json_text in rows:
+            if not item_qid:
+                continue
+
+            claim_values: List[str] = []
+            try:
+                if item_json_text:
+                    claim_values = self._extract_claim_values(
+                        json.loads(item_json_text),
+                        property_id,
+                        property_datatype,
+                    )
+            except Exception:
+                claim_values = []
+
+            expected_values = lookup.get(label_text, [])
+            for expected in expected_values:
+                if expected in claim_values:
+                    key = (label_text, expected)
+                    matches_by_key.setdefault(key, []).append(item_qid)
+                    results.setdefault(key, item_qid)
+
+        for key, qids in matches_by_key.items():
+            if len(qids) > 1 and not allow_ambiguous:
+                raise ValueError(
+                    f"Ambiguous match: Multiple items ({qids}) have label "
+                    f"'{key[0]}' and snak value '{key[1]}' for property "
+                    f"{property_id}"
+                )
+
+        return results
+
     def find_items_by_label_and_snak(
         self,
         keys: List[Tuple[str, Optional[str]]],
