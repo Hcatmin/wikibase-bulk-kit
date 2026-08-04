@@ -29,7 +29,7 @@ A declarative and modular framework for importing legacy CSV data into **Wikibas
 ### 1. Clone this repository
 
 ```bash
-git clone <url-del-repositorio>
+git clone <repository-url>
 cd wikibase-bulk-kit
 ```
 
@@ -110,7 +110,7 @@ wikibase-bulk-kit/
 Synchronise properties and items defined in a YAML file to Wikibase.
 
 ```bash
-wbk schema -p <ruta-al-schema.yml>
+wbk schema -p <path-to-schema.yml>
 ```
 
 **Example:**
@@ -124,7 +124,7 @@ wbk schema -p configs/schema.yml
 Process CSV mappings and create/update items in Wikibase according to the data and mappings.
 
 ```bash
-wbk mapping -p <ruta-al-mapping.yml>
+wbk mapping -p <path-to-mapping.yml>
 ```
 
 **Example:**
@@ -135,7 +135,7 @@ wbk mapping -p configs/datasets.yml
 
 ### `indexing` - Create indexing tables.
 
-Create Wikbase indexes needed for efficient search.
+Create Wikibase indexes needed for efficient search.
 
 ```bash
 wbk indexing
