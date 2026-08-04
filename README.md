@@ -1,49 +1,53 @@
 # Wikibase Bulk Kit
 
-Framework modular para carga masiva de datasets CSV hacia Wikibase. Permite sincronizar esquemas (propiedades e ítems) y mapear datos desde archivos CSV hacia una instancia de Wikibase.
+A declarative framework and modular for importing legacy CSV data into **Wikibase**. It allows for defining an initial schema (properties and items (e.g., classes)) and mapping data from a CSV into Wikibase through configurable project, schema, and mapping specifications. Efficient updates are supported for bulk upload via a [patched version of RaiseWikibase](https://github.com/ankaph/RaiseWikibase).
 
-## Requisitos
+> **Note:** This tool is in development. We strongly recommend to work
+> on an offline back-up of your Wikibase instance and to exercise caution
+> when working with such instances in production.
+
+## Requirements
 
 - Python 3.12+
 - Poetry
-- Acceso a una instancia de Wikibase
+- Access to a Wikibase instance
 
-## Instalación en Linux
+## Linux Installation
 
-### 1. Clonar el repositorio
+### 1. Clone this repository
 
 ```bash
 git clone <url-del-repositorio>
 cd wikibase-bulk-kit
 ```
 
-### 2. Instalar Poetry (si no está instalado)
+### 2. Install Poetry (if not already installed)
 
 ```bash
 curl -sSL https://install.python-poetry.org | python3 -
 ```
 
-### 3. Instalar dependencias
+### 3. Install dependencies
 
 ```bash
 poetry install
 ```
 
-### 4. Configurar variables de entorno
+### 4. Configure environment
 
-Crear un archivo `.env` en la raíz del proyecto con las siguientes variables:
+Create an `.env` file in the root of the project with the following variables:
 
 ```env
-# Configuración de Wikibase (requeridas)
+# Wikibase configuration (required)
 wikibase_url=http://localhost:8181
 mediawiki_api_url=http://localhost:8181/w/api.php
 sparql_endpoint_url=http://localhost:8282/proxy/wdqs/bigdata/namespace/wdq/sparql
 
-# Credenciales de Wikibase (requeridas)
+# Wikibase credentials (required)
 wikibase_username=Admin
 wikibase_password=your_password
 
-# Configuración de MySQL (opcional)
+# Wikibase's MySQL configuration (optional)
 mysql_host=localhost
 mysql_port=3306
 mysql_database=my_wiki
@@ -51,116 +55,114 @@ mysql_user=wikiuser
 mysql_password=sqlpass
 ```
 
-> **Nota:** La configuración de MySQL es opcional. Por defecto, la herramienta
-> intenta obtener estas variables accediendo directamente al contenedor Docker
-> de Wikibase.
+> **Note:** The MySQL configuration is optional. By default, the tool tries to
+> these variables by accessing directly the Docker container of Wikibase.
 
-## Comandos disponibles
+## Available commands
 
-Verificar que la instalación fue exitosa:
+Verify that the installation was successful:
 
 ```bash
 poetry shell
 wbk --help
 ```
 
-### `schema` - Sincronizar esquema
+### `schema` - Synchronise schema
 
-Sincroniza propiedades e ítems definidos en un archivo YAML hacia Wikibase.
+Synchronise properties and items defined in a YAML file to Wikibase.
 
 ```bash
 wbk schema -p <ruta-al-schema.yml>
 ```
 
-**Ejemplo:**
+**Example:**
 
 ```bash
 wbk schema -p configs/schema.yml
 ```
 
-### `mapping` - Procesar mapeos CSV
+### `mapping` - Process CSV mappings
 
-Procesa archivos CSV y crea/actualiza ítems en Wikibase según la configuración de mapeo.
+Process CSV mappings and create/update items in Wikibase according to the data and mappings.
 
 ```bash
 wbk mapping -p <ruta-al-mapping.yml>
 ```
 
-**Ejemplo:**
+**Example:**
 
 ```bash
 wbk mapping -p configs/datasets.yml
 ```
 
-### `indexing` - Construir tablas de indexación
+### `indexing` - Create indexing tables.
 
-Construye las tablas de indexación de Wikibase para optimizar búsquedas.
+Create Wikbase indexes needed for efficient search.
 
 ```bash
 wbk indexing
 ```
-> Acceso requerido al contenedor de Wikibase
+> Requires access to the Wikibase container.
 
-### `links` - Actualizar tablas de enlaces
+### `links` - Update tables with links
 
-Actualiza las tablas de enlaces en Wikibase.
+Update tables with links in Wikibase.
 
 ```bash
 wbk links
 ```
-
-> Acceso requerido al contenedor de Wikibase
+> Requires access to the Wikibase container.
 
 ## Configuraciones de ejemplo
 
-### Esquema (`configs/schema.yml`)
+### Schema (`configs/schema.yml`)
 
-Define las propiedades e ítems base que se sincronizarán en Wikibase:
+Defines the based properties and items that form the vocabulary needed to represent the target data in Wikibase:
 
 ```yaml
 namespace: "Chile Educational System"
-language: "es"
+language: "en"
 
 properties:
   - 
-    label: "región"
-    description: "Indica la región a la que pertenece un ítem"
+    label: "in region"
+    description: "Indicates the region to which the item belongs"
     datatype: "wikibase-item"
-    aliases: ["región administrativa", "región del país"]
+    aliases: ["in administrative region", "in region of Chile"]
 
   - 
-    label: "comuna"
-    description: "Especifica la comuna asociada a un ítem"
+    label: "in commune"
+    description: "Indicates the commune (comuna) to which the item belongs"
     datatype: "wikibase-item"
-    aliases: ["municipio", "localidad"]
+    aliases: ["in municipality", "in district"]
 
 items:
   - 
-    label: "comuna"
-    description: "División administrativa local en Chile"
-    aliases: ["municipio", "localidad"]
+    label: "commune"
+    description: "Local administrative division of Chile"
+    aliases: ["municipality", "district"]
     statements:
       - 
-        label: "instancia de"
-        value: "clase"
+        label: "instance of"
+        value: "class"
         datatype: "wikibase-item"
 ```
 
-**Tipos de datos soportados para propiedades:**
-- `wikibase-item` - Referencia a otro ítem
-- `quantity` - Valor numérico
-- `time` - Fecha/hora
-- `globe-coordinate` - Coordenadas geográficas
-- `string` - Texto
+**Types of data supported for properties:**
+- `wikibase-item` - Reference to another Wikibase item
+- `quantity` - Numeric value
+- `time` - Data/time
+- `globe-coordinate` - Geographic coordinates
+- `string` - Text
 
-### Mapeo de datos (`configs/datasets.yml`)
+### Data mapping (`configs/datasets.yml`)
 
-Define cómo se mapean los datos CSV hacia ítems en Wikibase:
+Defines how to map CSV data into Wikibase items and statements:
 
 ```yaml
 name: "Chilean Schools Mapping"
 description: "Mapping configuration for Chilean educational establishments"
-language: "es"
+language: "en"
 
 encoding: "utf-8"
 delimiter: ";"
@@ -173,46 +175,45 @@ csv_files:
       - item:
           label: "{NOM_RBD}"
           snak:
-            property: "rol base de datos del establecimiento"
+            property: "numerical identifer (RBD - rol base de datos)"
             value: "{RBD}"
-        description: "Colegio {RBD} de la comuna de {NOM_COM_RBD}"
+        description: "College {RBD} of the commune {NOM_COM_RBD}"
         statements:
-          - property: "instancia de"
+          - property: "instance of"
             value:
-              label: "colegio"
-          - property: "comuna"
+              label: "college"
+          - property: "commune"
             value: 
-              label: "{NOM_COM_RBD}" # item debe existir previamente (mapear)
+              label: "{NOM_COM_RBD}" # maps to existing item, if present
 ```
 
-**Características del mapeo:**
-- Uso de placeholders `{COLUMNA}` para referenciar valores del CSV
-- Soporte para calificadores (qualifiers) en statements
-- Estrategias de actualización: `replace_all`, `append_or_replace`
-- Identificación de ítems mediante `snak` (propiedad + valor único)
+**Features of the mappings:**
+- Use placeholders like `{COLUMN}` to reference values from the CSV
+- Qualifiers in statements are supported
+- Different reconciliation strategies: `replace_all`, `append_or_replace`
+- Reconcile items via `snak`s (properties with unique values to identify entities)
 
-## Estructura del proyecto
+## Project structure
 
 ```
 wikibase-bulk-kit/
-├── wbk/                    # Código principal
-│   ├── cli.py              # Punto de entrada CLI
-│   ├── config/             # Configuración y settings
-│   ├── mapping/            # Procesador de mapeos CSV
-│   ├── schema/             # Sincronizador de esquemas
-│   └── backend/            # Integración con Wikibase
-├── configs/                # Archivos de configuración
-│   ├── schema.yml          # Esquema de propiedades e ítems
-│   └── datasets.yml        # Mapeo de datasets CSV
-├── data/                   # Archivos CSV de datos
-└── RaiseWikibase/          # Helpers legacy
+├── wbk/                    # Main code
+│   ├── cli.py              # Command-line-interfact
+│   ├── config/             # Configuration and settings
+│   ├── mapping/            # CSV mapping processor
+│   ├── schema/             # Schema processor
+│   └── backend/            # Integration with Wikibase
+├── configs/                # Specifications and configurations
+│   ├── schema.yml          # Schema specification
+│   └── datasets.yml        # CSV mapping specification
+├── data/                   # Folder with CSV data
+└── RaiseWikibase/          # External library used for bulk loading
 ```
 
-## Flujo de trabajo típico
+## Typical workflow
 
-1. **Definir el esquema** en `configs/schema.yml` con las propiedades e ítems base
-2. **Sincronizar el esquema** con `wbk schema -p configs/schema.yml`
-3. **Configurar el mapeo** en un archivo YAML que referencie los CSV
-4. **Ejecutar el mapeo** con `wbk mapping -p configs/datasets.yml`
-5. **Construir índices** con `wbk indexing` y `wbk links`
-
+1. **Define the schema** in `configs/schema.yml` with base properties and items (classes)
+2. **Synchronise the schema** with `wbk schema -p configs/schema.yml`
+3. **Define the mapping** in a YAML that references the CSV files
+4. **Process the mapping** with `wbk mapping -p configs/datasets.yml`
+5. **Construct indexes and links** with `wbk indexing` and `wbk links`
