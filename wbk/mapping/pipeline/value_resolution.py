@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Tuple, Set
+from typing import Any, Tuple, Set
 import re
 
 import pandas as pd
@@ -14,34 +14,56 @@ from .context import MappingContext
 class ValueResolver:
     """Parses `ValueSpec` structures and resolves them to concrete values."""
 
+    def __init__(self) -> None:
+        self._template_columns_cache: dict[str, list[str]] = {}
+
     def extract_columns(self, value_spec: ValueSpec | None) -> list[str]:
         """Return dataframe columns required to resolve a value spec."""
-        columns: list[str] = []
         if value_spec is None:
-            return columns
+            return []
 
-        if isinstance(value_spec, ValueDefinition):
-            if value_spec.label:
-                columns.extend(self._extract_template_columns(value_spec.label))
-                columns.append(value_spec.label)
-            if value_spec.snak and value_spec.snak.value:
-                columns.extend(self._extract_template_columns(value_spec.snak.value))
-                columns.append(value_spec.snak.value)
-        elif isinstance(value_spec, str):
-            columns.append(value_spec)
-            columns.extend(self._extract_template_columns(value_spec))
-        elif isinstance(value_spec, dict):
-            column_name = value_spec.get("column") or value_spec.get("value_column")
-            if column_name:
-                columns.append(column_name)
-            if "value" in value_spec and isinstance(value_spec["value"], str):
-                columns.extend(self._extract_template_columns(value_spec["value"]))
-            if "label" in value_spec and isinstance(value_spec["label"], str):
-                columns.extend(self._extract_template_columns(value_spec["label"]))
-        elif isinstance(value_spec, list):
-            for elem in value_spec:
-                columns.extend(self.extract_columns(elem))
+        columns = self._extract_columns(value_spec)
         return list(dict.fromkeys(columns))
+
+    def _extract_columns(self, value_spec: ValueSpec) -> list[str]:
+        if isinstance(value_spec, ValueDefinition):
+            return self._extract_columns_from_value_definition(value_spec)
+        if isinstance(value_spec, str):
+            columns = [value_spec]
+            columns.extend(self._extract_template_columns(value_spec))
+            return columns
+        if isinstance(value_spec, dict):
+            return self._extract_columns_from_dict(value_spec)
+        if isinstance(value_spec, list):
+            columns: list[str] = []
+            for elem in value_spec:
+                columns.extend(self._extract_columns(elem))
+            return columns
+        return []
+
+    def _extract_columns_from_value_definition(
+        self,
+        value_definition: ValueDefinition,
+    ) -> list[str]:
+        columns: list[str] = []
+        if value_definition.label:
+            columns.extend(self._extract_template_columns(value_definition.label))
+            columns.append(value_definition.label)
+        if value_definition.snak and value_definition.snak.value:
+            columns.extend(self._extract_template_columns(value_definition.snak.value))
+            columns.append(value_definition.snak.value)
+        return columns
+
+    def _extract_columns_from_dict(self, value_spec: dict[str, Any]) -> list[str]:
+        columns: list[str] = []
+        column_name = value_spec.get("column") or value_spec.get("value_column")
+        if column_name:
+            columns.append(column_name)
+        if "value" in value_spec and isinstance(value_spec["value"], str):
+            columns.extend(self._extract_template_columns(value_spec["value"]))
+        if "label" in value_spec and isinstance(value_spec["label"], str):
+            columns.extend(self._extract_template_columns(value_spec["label"]))
+        return columns
 
     def extract_item_lookups(
         self,
@@ -59,60 +81,143 @@ class ValueResolver:
         label_only: set[str] = set()
         unique_keys: set[tuple[str, str, str]] = set()
 
-        def add_labels_from_series(template: str | None):
-            if template is None:
-                return set()
-            if dataframe is not None and template in dataframe.columns:
-                return set(
-                    dataframe[template]
-                    .dropna()
-                    .astype(str)
-                    .map(str.strip)
-                    .tolist()
-                )
-            return {
-                val
-                for val in self._resolve_series_from_template(template, dataframe)
-                if val
-            }
-
         if value_spec is None:
             return label_only, unique_keys
 
-        if isinstance(value_spec, ValueDefinition):
-            labels = add_labels_from_series(value_spec.label)
-            if value_spec.snak:
-                values = self._resolve_series_from_template(
-                    value_spec.snak.value, dataframe
-                )
-                for lbl in labels or {None}:
-                    for val in values:
-                        if lbl and val:
-                            unique_keys.add(
-                                (
-                                    lbl,
-                                    value_spec.snak.property,
-                                    val,
-                                )
-                            )
-            else:
-                label_only.update(lbl for lbl in labels if lbl)
-        elif isinstance(value_spec, str):
-            label_only.update(add_labels_from_series(value_spec))
-        elif isinstance(value_spec, dict):
-            col = value_spec.get("column") or value_spec.get("value_column")
-            if col:
-                label_only.update(add_labels_from_series(col))
-            elif "label" in value_spec:
-                label_only.add(str(value_spec["label"]))
-            elif "value" in value_spec:
-                label_only.add(str(value_spec["value"]))
-        elif isinstance(value_spec, list):
-            for elem in value_spec:
-                l_only, u_keys = self.extract_item_lookups(elem, dataframe)
-                label_only.update(l_only)
-                unique_keys.update(u_keys)
+        self._extract_item_lookups_into(
+            value_spec,
+            dataframe,
+            label_only,
+            unique_keys,
+        )
         return label_only, unique_keys
+
+    def _add_labels_from_series(
+        self,
+        template: str | None,
+        dataframe: pd.DataFrame | None,
+    ) -> set[str]:
+        if template is None:
+            return set()
+        if dataframe is not None and template in dataframe.columns:
+            return set(
+                dataframe[template]
+                .dropna()
+                .astype(str)
+                .map(str.strip)
+                .tolist()
+            )
+        return {
+            value
+            for value in self._resolve_series_from_template(template, dataframe)
+            if value
+        }
+
+    def _extract_item_lookups_into(
+        self,
+        value_spec: ValueSpec,
+        dataframe: pd.DataFrame | None,
+        label_only: set[str],
+        unique_keys: set[tuple[str, str, str]],
+    ) -> None:
+        if isinstance(value_spec, ValueDefinition):
+            self._extract_item_lookups_from_value_definition(
+                value_spec,
+                dataframe,
+                label_only,
+                unique_keys,
+            )
+            return
+
+        if isinstance(value_spec, str):
+            self._extract_item_lookups_from_string(
+                value_spec,
+                dataframe,
+                label_only,
+            )
+            return
+
+        if isinstance(value_spec, dict):
+            self._extract_item_lookups_from_dict(
+                value_spec,
+                dataframe,
+                label_only,
+            )
+            return
+
+        if isinstance(value_spec, list):
+            self._extract_item_lookups_from_list(
+                value_spec,
+                dataframe,
+                label_only,
+                unique_keys,
+            )
+
+    def _extract_item_lookups_from_value_definition(
+        self,
+        value_definition: ValueDefinition,
+        dataframe: pd.DataFrame | None,
+        label_only: set[str],
+        unique_keys: set[tuple[str, str, str]],
+    ) -> None:
+        labels = self._add_labels_from_series(value_definition.label, dataframe)
+        if not value_definition.snak:
+            label_only.update(label for label in labels if label)
+            return
+
+        values = self._resolve_series_from_template(
+            value_definition.snak.value,
+            dataframe,
+        )
+        for label in labels or {None}:
+            for value in values:
+                if label and value:
+                    unique_keys.add(
+                        (
+                            label,
+                            value_definition.snak.property,
+                            value,
+                        )
+                    )
+
+    def _extract_item_lookups_from_string(
+        self,
+        value_spec: str,
+        dataframe: pd.DataFrame | None,
+        label_only: set[str],
+    ) -> None:
+        label_only.update(self._add_labels_from_series(value_spec, dataframe))
+
+    def _extract_item_lookups_from_dict(
+        self,
+        value_spec: dict[str, Any],
+        dataframe: pd.DataFrame | None,
+        label_only: set[str],
+    ) -> None:
+        column_name = value_spec.get("column") or value_spec.get("value_column")
+        if column_name:
+            label_only.update(self._add_labels_from_series(column_name, dataframe))
+            return
+        if "label" in value_spec:
+            label_only.add(str(value_spec["label"]))
+            return
+        if "value" in value_spec:
+            label_only.add(str(value_spec["value"]))
+
+    def _extract_item_lookups_from_list(
+        self,
+        value_specs: list[Any],
+        dataframe: pd.DataFrame | None,
+        label_only: set[str],
+        unique_keys: set[tuple[str, str, str]],
+    ) -> None:
+        for value_spec in value_specs:
+            self._extract_item_lookups_into(
+                value_spec,
+                dataframe,
+                label_only,
+                unique_keys,
+            )
 
     def resolve(
         self,
@@ -125,60 +230,97 @@ class ValueResolver:
         if value_spec is None:
             raise ValueError("No value specified")
 
-        def resolve_element(elem: ValueSpec):
-            if isinstance(elem, ValueDefinition):
-                label_value = self._render_template(elem.label, row) if elem.label else None
-                if elem.snak:
-                    unique_value = self._render_template(elem.snak.value, row)
-                    return context.get_qid_by_unique_key(
-                        label_value,
-                        elem.snak.property,
-                        unique_value,
-                    )
-                if datatype == "wikibase-item":
-                    qid = context.get_qid_by_label(label_value)
-                    return qid or label_value
-                return label_value
-
-            if isinstance(elem, str):
-                if elem in row.index:
-                    raw = row[elem]
-                elif "{" in elem:
-                    raw = self._render_template(elem, row)
-                else:
-                    raw = elem
-                if datatype == "wikibase-item":
-                    qid = context.get_qid_by_label(raw)
-                    return qid or raw
-                return raw
-
-            if isinstance(elem, dict):
-                if "column" in elem:
-                    return row.get(elem["column"])
-                if "value" in elem:
-                    val = elem["value"]
-                    if isinstance(val, str) and "{" in val:
-                        return self._render_template(val, row)
-                    return val
-                if "label" in elem:
-                    lbl = elem["label"]
-                    if isinstance(lbl, str) and "{" in lbl:
-                        lbl = self._render_template(lbl, row)
-                    if datatype == "wikibase-item":
-                        qid = context.get_qid_by_label(lbl)
-                        return qid or lbl
-                    return lbl
-                raise ValueError(f"Invalid value spec dict: {elem}")
-
-            if isinstance(elem, list):
-                return tuple(resolve_element(sub) for sub in elem)
-
-            return elem
-
         if isinstance(value_spec, list):
-            return tuple(resolve_element(elem) for elem in value_spec)
+            return tuple(
+                self._resolve_element(elem, row, datatype, context)
+                for elem in value_spec
+            )
 
-        resolved = resolve_element(value_spec)
+        resolved = self._resolve_element(value_spec, row, datatype, context)
+        return self._normalize_resolved_value(resolved, datatype)
+
+    def _resolve_element(
+        self,
+        element: ValueSpec,
+        row: pd.Series,
+        datatype: str | None,
+        context: MappingContext,
+    ) -> Any:
+        if isinstance(element, ValueDefinition):
+            return self._resolve_value_definition(element, row, datatype, context)
+        if isinstance(element, str):
+            return self._resolve_string_spec(element, row, datatype, context)
+        if isinstance(element, dict):
+            return self._resolve_dict_spec(element, row, datatype, context)
+        if isinstance(element, list):
+            return tuple(
+                self._resolve_element(sub_element, row, datatype, context)
+                for sub_element in element
+            )
+        return element
+
+    def _resolve_value_definition(
+        self,
+        value_definition: ValueDefinition,
+        row: pd.Series,
+        datatype: str | None,
+        context: MappingContext,
+    ) -> Any:
+        label_value = (
+            self._render_template(value_definition.label, row)
+            if value_definition.label
+            else None
+        )
+        if value_definition.snak:
+            unique_value = self._render_template(value_definition.snak.value, row)
+            return context.get_qid_by_unique_key(
+                label_value,
+                value_definition.snak.property,
+                unique_value,
+            )
+        return self._resolve_wikibase_item_value(label_value, datatype, context)
+
+    def _resolve_string_spec(
+        self,
+        value: str,
+        row: pd.Series,
+        datatype: str | None,
+        context: MappingContext,
+    ) -> Any:
+        if value in row.index:
+            raw = row[value]
+        elif "{" in value:
+            raw = self._render_template(value, row)
+        else:
+            raw = value
+        return self._resolve_wikibase_item_value(raw, datatype, context)
+
+    def _resolve_dict_spec(
+        self,
+        value_spec: dict[str, Any],
+        row: pd.Series,
+        datatype: str | None,
+        context: MappingContext,
+    ) -> Any:
+        if "column" in value_spec:
+            return row.get(value_spec["column"])
+        if "value" in value_spec:
+            value = value_spec["value"]
+            if isinstance(value, str) and "{" in value:
+                return self._render_template(value, row)
+            return value
+        if "label" in value_spec:
+            label_value = value_spec["label"]
+            if isinstance(label_value, str) and "{" in label_value:
+                label_value = self._render_template(label_value, row)
+            return self._resolve_wikibase_item_value(label_value, datatype, context)
+        raise ValueError(f"Invalid value spec dict: {value_spec}")
+
+    @staticmethod
+    def _normalize_resolved_value(
+        resolved: Any,
+        datatype: str | None,
+    ) -> Any:
         if (
             datatype == "wikibase-item"
             and isinstance(resolved, str)
@@ -187,6 +329,17 @@ class ValueResolver:
         ):
             return resolved
         return resolved
+
+    @staticmethod
+    def _resolve_wikibase_item_value(
+        value: Any,
+        datatype: str | None,
+        context: MappingContext,
+    ) -> Any:
+        if datatype != "wikibase-item":
+            return value
+        qid = context.get_qid_by_label(value)
+        return qid or value
 
     def _resolve_series_from_template(
         self,
@@ -240,8 +393,12 @@ class ValueResolver:
             result = result.replace(f"{{{column}}}", replacement)
         return result
 
-    @staticmethod
-    def _extract_template_columns(template: str) -> list[str]:
+    def _extract_template_columns(self, template: str) -> list[str]:
         if not template or "{" not in template:
             return []
-        return list(dict.fromkeys(re.findall(r"{(.*?)}", template)))
+        cached = self._template_columns_cache.get(template)
+        if cached is not None:
+            return cached
+        columns = list(dict.fromkeys(re.findall(r"{(.*?)}", template)))
+        self._template_columns_cache[template] = columns
+        return columns

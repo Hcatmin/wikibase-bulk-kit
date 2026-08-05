@@ -41,6 +41,62 @@ class ClaimBuilder:
             snaktype="value",
         )
 
+    def _resolve_claim_value(
+        self,
+        statement: StatementDefinition,
+        row: pd.Series,
+        datatype: str | None,
+        context: MappingContext,
+    ):
+        try:
+            return self.value_resolver.resolve(
+                statement.value,
+                row,
+                datatype,
+                context,
+            )
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _is_invalid_claim_value(value) -> bool:
+        return isinstance(value, tuple) and any(part == " " for part in value)
+
+    def _build_snaks(
+        self,
+        statements: list[StatementDefinition] | None,
+        row: pd.Series,
+        context: MappingContext,
+    ) -> list[dict]:
+        snaks: list[dict] = []
+        if not statements:
+            return snaks
+        for statement in statements:
+            snaks.append(self._create_snak(statement, row, context))
+        return snaks
+
+    @staticmethod
+    def _build_mainsnak(
+        property_id: str,
+        datatype: str | None,
+        value,
+    ) -> dict:
+        return snak(
+            datatype=datatype or "",
+            value=value,
+            prop=property_id,
+            snaktype="value",
+        )
+
+    @staticmethod
+    def _apply_claim_rank(
+        claim_dict: dict,
+        property_id: str,
+        rank: str | None,
+    ) -> None:
+        if rank and rank != "normal":
+            claim_dict[property_id][0]["rank"] = rank
+
     def build_claim(
         self,
         statement: StatementDefinition,
@@ -51,36 +107,16 @@ class ClaimBuilder:
         if not property_id:
             return None
 
-        try:
-            value = self.value_resolver.resolve(
-                statement.value,
-                row,
-                datatype,
-                context,
-            )
-        except ValueError:
+        value = self._resolve_claim_value(statement, row, datatype, context)
+        if value is None:
             return None
 
-        if isinstance(value, tuple) and any(part == " " for part in value):
+        if self._is_invalid_claim_value(value):
             return None
 
-        qualifiers: list[dict] = []
-        if statement.qualifiers:
-            for qualifier in statement.qualifiers:
-                qualifiers.append(self._create_snak(qualifier, row, context))
-
-        references: list[dict] = []
-        if statement.references:
-            for reference in statement.references:
-                references.append(self._create_snak(reference, row, context))
-
-        mainsnak_dict = snak(
-            datatype=datatype or "",
-            value=value,
-            prop=property_id,
-            snaktype="value",
-        )
-
+        qualifiers = self._build_snaks(statement.qualifiers, row, context)
+        references = self._build_snaks(statement.references, row, context)
+        mainsnak_dict = self._build_mainsnak(property_id, datatype, value)
         if not mainsnak_dict:
             return None
 
@@ -90,9 +126,7 @@ class ClaimBuilder:
             qualifiers=qualifiers,
             references=references,
         )
-
-        if statement.rank and statement.rank != "normal":
-            claim_dict[property_id][0]["rank"] = statement.rank
+        self._apply_claim_rank(claim_dict, property_id, statement.rank)
 
         return claim_dict
 

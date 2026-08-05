@@ -124,6 +124,29 @@ class RaiseWikibaseBackend(BackendStrategy):
             empty_item["id"] = item_qid
         return empty_item
 
+    def _build_item_entity_from_json(
+        self,
+        qid: str,
+        item_json: dict[str, Any] | None,
+        language: str,
+        fallback_label: Optional[str] = None,
+    ) -> dict:
+        label_for_empty = fallback_label or qid
+        if item_json:
+            claims = item_json.get("claims", {}) or {}
+            labels_dict = item_json.get("labels", {}) or {}
+            descriptions_dict = item_json.get("descriptions", {}) or {}
+            item_entity = entity(
+                labels=labels_dict,
+                aliases={},
+                descriptions=descriptions_dict,
+                claims=claims,
+                etype="item",
+            )
+            item_entity["id"] = qid
+            return item_entity
+        return self._create_empty_item(qid, label_for_empty, language)
+
     def _build_item_entity(
         self,
         qid: str,
@@ -137,19 +160,12 @@ class RaiseWikibaseBackend(BackendStrategy):
                 if isinstance(item_json_text, bytes):
                     item_json_text = item_json_text.decode("utf-8")
                 item_json = json.loads(item_json_text)
-                claims = item_json.get("claims", {}) or {}
-                labels_dict = item_json.get("labels", {}) or {}
-                descriptions_dict = item_json.get("descriptions", {}) or {}
-
-                item_entity = entity(
-                    labels=labels_dict,
-                    aliases={},
-                    descriptions=descriptions_dict,
-                    claims=claims,
-                    etype="item",
+                return self._build_item_entity_from_json(
+                    qid,
+                    item_json,
+                    language,
+                    fallback_label=label_for_empty,
                 )
-                item_entity["id"] = qid
-                return item_entity
             except Exception as exc:
                 print(f"Warning: Could not parse item JSON for {qid}: {exc}")
 
@@ -371,6 +387,40 @@ class RaiseWikibaseBackend(BackendStrategy):
             results[label_text] = f"Q{item_id}"
         return results
 
+    def _bulk_find_label_qid_rows_db(
+        self,
+        cursor: Any,
+        labels: List[str],
+    ) -> List[Tuple[str, str]]:
+        """Return all (label, qid) matches for the given labels.
+
+        Unlike `_bulk_find_items_db`, this preserves multiple QIDs for the same label,
+        which is needed for ambiguity checks and snak-based filtering.
+        """
+        if not labels:
+            return []
+
+        placeholders = ",".join(["%s"] * len(labels))
+        query = f"""
+        SELECT wbx_text as text, CONCAT('Q', wbit_item_id) as qid
+        FROM wbt_item_terms
+        INNER JOIN wbt_term_in_lang ON wbit_term_in_lang_id = wbtl_id
+        INNER JOIN wbt_text_in_lang ON wbtl_text_in_lang_id = wbxl_id
+        INNER JOIN wbt_text ON wbxl_text_id = wbx_id
+        WHERE wbtl_type_id = 1 AND wbx_text IN ({placeholders})
+        """
+        try:
+            cursor.execute(query, labels)
+            rows = cursor.fetchall()
+        except Exception as exc:
+            print(f"Error fetching label/qid rows: {exc}")
+            return []
+
+        return [
+            (_decode_text(label_text).replace("\\'", "'"), _decode_text(qid_text))
+            for label_text, qid_text in rows
+        ]
+
     def _select_qid_by_label(self, cursor: Any, label: str) -> Optional[str]:
         query = """
         SELECT wbit_item_id 
@@ -446,64 +496,18 @@ class RaiseWikibaseBackend(BackendStrategy):
         with self._db_cursor() as cursor:
             return self._bulk_find_items_db(cursor, sanitized)
 
-    def _fetch_items_with_data(
-        self,
-        cursor: Any,
-        labels: List[str],
-        language: str = "en",
-    ) -> List[Tuple[str, Optional[str], Any]]:
-        if not labels:
-            return []
-
-        normalized = [self._normalize_label(lbl) for lbl in labels if self._normalize_label(lbl)]
-        if not normalized:
-            return []
-
-        normalized = list(dict.fromkeys(normalized))
-        rows: List[Tuple[str, Optional[str], Any]] = []
-
-        sanitized = [self._escape_label(lbl) for lbl in normalized]
-        placeholders = ",".join(["%s"] * len(sanitized))
-        query = f"""
-        SELECT 
-            wbx_text as label,
-            CONCAT('Q', wbit_item_id) as item_qid,
-            text.old_text as item_json
-        FROM wbt_item_terms 
-        INNER JOIN wbt_term_in_lang ON wbit_term_in_lang_id = wbtl_id 
-        INNER JOIN wbt_text_in_lang ON wbtl_text_in_lang_id = wbxl_id 
-        INNER JOIN wbt_text ON wbxl_text_id = wbx_id 
-        LEFT JOIN page ON CAST(page.page_title AS CHAR) = CAST(CONCAT('Q', wbit_item_id) AS CHAR)
-        LEFT JOIN text ON text.old_id = page.page_latest
-        WHERE wbtl_type_id = 1 AND wbx_text IN ({placeholders})
-        """
-
-        try:
-            cursor.execute(query, sanitized)
-            results = cursor.fetchall()
-        except Exception as exc:
-            print(f"Error fetching item data: {exc}")
-            return rows
-
-        for label_text, item_qid, item_json_text in results:
-            decoded_label = _decode_text(label_text).replace("\\'", "'")
-            rows.append((decoded_label, item_qid, item_json_text))
-
-        return rows
-
-    def _bulk_find_items_with_data_by_qid_db(
+    def _bulk_fetch_item_json_by_qid_db(
         self,
         cursor: Any,
         qids: List[str],
-        language: str,
-    ) -> Dict[str, dict]:
+    ) -> Dict[str, Any]:
+        """Fetch raw item JSON text by QID using indexed page title lookup."""
         if not qids:
             return {}
 
-        items_by_qid: Dict[str, dict] = {}
         placeholders = ",".join(["%s"] * len(qids))
         query = f"""
-        SELECT 
+        SELECT
             page.page_title as qid,
             text.old_text as item_json
         FROM page
@@ -516,11 +520,61 @@ class RaiseWikibaseBackend(BackendStrategy):
             cursor.execute(query, qids)
             results = cursor.fetchall()
         except Exception as exc:
-            print(f"Error in QID data bulk search: {exc}")
-            return items_by_qid
+            print(f"Error fetching item JSON by QID: {exc}")
+            return {}
 
+        json_by_qid: Dict[str, Any] = {}
         for qid_text, item_json_text in results:
             qid = _decode_text(qid_text)
+            json_by_qid[qid] = item_json_text
+        return json_by_qid
+
+    def _fetch_items_with_data(
+        self,
+        cursor: Any,
+        labels: List[str],
+        language: str = "en",
+    ) -> List[Tuple[str, Optional[str], Any]]:
+        """Fetch (label, qid, item_json) without the casted page join.
+
+        Step 1 resolves labels -> qids using indexed term tables.
+        Step 2 loads JSON by qid via page.page_title IN (...), which uses the page index.
+        """
+        if not labels:
+            return []
+
+        normalized = [
+            self._normalize_label(lbl) for lbl in labels if self._normalize_label(lbl)
+        ]
+        if not normalized:
+            return []
+
+        normalized = list(dict.fromkeys(normalized))
+        sanitized = [self._escape_label(lbl) for lbl in normalized]
+        label_qid_rows = self._bulk_find_label_qid_rows_db(cursor, sanitized)
+        if not label_qid_rows:
+            return []
+
+        qids = list(dict.fromkeys(qid for _, qid in label_qid_rows if qid))
+        item_json_by_qid = self._bulk_fetch_item_json_by_qid_db(cursor, qids)
+
+        rows: List[Tuple[str, Optional[str], Any]] = []
+        for label_text, item_qid in label_qid_rows:
+            rows.append((label_text, item_qid, item_json_by_qid.get(item_qid)))
+        return rows
+
+    def _bulk_find_items_with_data_by_qid_db(
+        self,
+        cursor: Any,
+        qids: List[str],
+        language: str,
+    ) -> Dict[str, dict]:
+        if not qids:
+            return {}
+
+        items_by_qid: Dict[str, dict] = {}
+        item_json_by_qid = self._bulk_fetch_item_json_by_qid_db(cursor, qids)
+        for qid, item_json_text in item_json_by_qid.items():
             items_by_qid[qid] = self._build_item_entity(qid, item_json_text, language)
 
         return items_by_qid
@@ -633,6 +687,131 @@ class RaiseWikibaseBackend(BackendStrategy):
 
         return items_by_qid
 
+    def find_qids_by_labels(
+        self,
+        labels: List[str],
+        allow_ambiguous: bool = False,
+    ) -> Dict[str, Optional[str]]:
+        """Find QIDs by label without loading item JSON."""
+        if not labels:
+            return {}
+
+        normalized = [
+            self._normalize_label(lbl) for lbl in labels
+            if self._normalize_label(lbl)
+        ]
+        if not normalized:
+            return {}
+
+        normalized = list(dict.fromkeys(normalized))
+        with self._db_cursor() as cursor:
+            rows = self._bulk_find_label_qid_rows_db(
+                cursor, [self._escape_label(lbl) for lbl in normalized]
+            )
+
+        qids_by_label: Dict[str, List[str]] = {}
+        for label_text, item_qid in rows:
+            if item_qid:
+                qids_by_label.setdefault(label_text, []).append(item_qid)
+
+        results: Dict[str, Optional[str]] = {}
+        for label in normalized:
+            qids = qids_by_label.get(label, [])
+            if len(qids) > 1 and not allow_ambiguous:
+                raise ValueError(
+                    f"Ambiguous match: Multiple items ({qids}) have the label "
+                    f"'{label}'. Use description or statement to disambiguate."
+                )
+            results[label] = qids[0] if qids else None
+        return results
+
+    def find_qids_by_labels_and_descriptions(
+        self,
+        pairs: List[Tuple[str, str]],
+        language: str = "en",
+    ) -> Dict[Tuple[str, str], Optional[str]]:
+        """Find QIDs for label+description pairs without loading item JSON."""
+        if not pairs:
+            return {}
+
+        normalized_pairs: List[Tuple[str, str]] = []
+        for label, desc in pairs:
+            norm_label = self._normalize_label(label)
+            norm_desc = self._normalize_label(desc)
+            if norm_label and norm_desc:
+                normalized_pairs.append((norm_label, norm_desc))
+
+        if not normalized_pairs:
+            return {}
+
+        return self._find_qids_by_label_and_description(normalized_pairs)
+
+    def find_qids_by_label_and_snak(
+        self,
+        keys: List[Tuple[str, Optional[str]]],
+        property_id: str,
+        property_datatype: Optional[str] = None,
+        language: str = "en",
+        allow_ambiguous: bool = False,
+    ) -> Dict[Tuple[str, Optional[str]], Optional[str]]:
+        """Find QIDs by label+snak without building full item entities."""
+        if not keys:
+            return {}
+
+        normalized_keys: List[Tuple[str, str]] = []
+        for label, value in keys:
+            norm_label = self._normalize_label(label)
+            norm_value = self._normalize_unique_value(value, property_datatype)
+            if norm_label and norm_value:
+                normalized_keys.append((norm_label, norm_value))
+
+        if not normalized_keys:
+            return {}
+
+        label_set = list(dict.fromkeys(label for label, _ in normalized_keys))
+        with self._db_cursor() as cursor:
+            rows = self._fetch_items_with_data(
+                cursor, label_set, language=language
+            )
+
+        results: Dict[Tuple[str, Optional[str]], Optional[str]] = {}
+        lookup: Dict[str, List[str]] = {}
+        for label, value in normalized_keys:
+            lookup.setdefault(label, []).append(value)
+
+        matches_by_key: Dict[Tuple[str, str], List[str]] = {}
+        for label_text, item_qid, item_json_text in rows:
+            if not item_qid:
+                continue
+
+            claim_values: List[str] = []
+            try:
+                if item_json_text:
+                    claim_values = self._extract_claim_values(
+                        json.loads(item_json_text),
+                        property_id,
+                        property_datatype,
+                    )
+            except Exception:
+                claim_values = []
+
+            expected_values = lookup.get(label_text, [])
+            for expected in expected_values:
+                if expected in claim_values:
+                    key = (label_text, expected)
+                    matches_by_key.setdefault(key, []).append(item_qid)
+                    results.setdefault(key, item_qid)
+
+        for key, qids in matches_by_key.items():
+            if len(qids) > 1 and not allow_ambiguous:
+                raise ValueError(
+                    f"Ambiguous match: Multiple items ({qids}) have label "
+                    f"'{key[0]}' and snak value '{key[1]}' for property "
+                    f"{property_id}"
+                )
+
+        return results
+
     def find_items_by_label_and_snak(
         self,
         keys: List[Tuple[str, Optional[str]]],
@@ -689,15 +868,18 @@ class RaiseWikibaseBackend(BackendStrategy):
                 continue
 
             claim_values = []
+            parsed_item_json: dict[str, Any] | None = None
             try:
                 if item_json_text:
+                    parsed_item_json = json.loads(item_json_text)
                     claim_values = self._extract_claim_values(
-                        json.loads(item_json_text),
+                        parsed_item_json,
                         property_id,
                         property_datatype,
                     )
             except Exception:
                 claim_values = []
+                parsed_item_json = None
 
             expected_values = lookup.get(label_text, [])
             for expected in expected_values:
@@ -705,12 +887,20 @@ class RaiseWikibaseBackend(BackendStrategy):
                     key = (label_text, expected)
                     matches_by_key.setdefault(key, []).append(item_qid)
                     if key not in results:
-                        item_entity = self._build_item_entity(
-                            item_qid,
-                            item_json_text,
-                            language,
-                            fallback_label=label_text,
-                        )
+                        if parsed_item_json is not None:
+                            item_entity = self._build_item_entity_from_json(
+                                item_qid,
+                                parsed_item_json,
+                                language,
+                                fallback_label=label_text,
+                            )
+                        else:
+                            item_entity = self._build_item_entity(
+                                item_qid,
+                                item_json_text,
+                                language,
+                                fallback_label=label_text,
+                            )
                         results[key] = copy.deepcopy(item_entity)
 
         # Check for ambiguity
@@ -759,39 +949,46 @@ class RaiseWikibaseBackend(BackendStrategy):
 
         normalized = list(dict.fromkeys(normalized))
         with self._db_cursor() as cursor:
-            rows = self._fetch_items_with_data(cursor, normalized, language)
+            # First get all label -> qid matches using indexed term tables only.
+            rows = self._bulk_find_label_qid_rows_db(
+                cursor, [self._escape_label(lbl) for lbl in normalized]
+            )
 
-        # Group items by label to detect ambiguity
-        items_by_label: Dict[str, List[Tuple[str, Any]]] = {}
-        for label_text, item_qid, item_json_text in rows:
-            if item_qid:
-                items_by_label.setdefault(label_text, []).append(
-                    (item_qid, item_json_text)
-                )
+            # Group items by label for ambiguity handling before loading JSON blobs.
+            qids_by_label: Dict[str, List[str]] = {}
+            for label_text, item_qid in rows:
+                if item_qid:
+                    qids_by_label.setdefault(label_text, []).append(item_qid)
+
+            selected_qids: List[str] = []
+            selected_qid_by_label: Dict[str, str] = {}
+            for label in normalized:
+                items = qids_by_label.get(label, [])
+                if len(items) > 1 and not allow_ambiguous:
+                    raise ValueError(
+                        f"Ambiguous match: Multiple items ({items}) have the label "
+                        f"'{label}'. Use description or statement to disambiguate."
+                    )
+                if items:
+                    chosen_qid = items[0]
+                    selected_qid_by_label[label] = chosen_qid
+                    selected_qids.append(chosen_qid)
+
+            items_by_qid = self._bulk_find_items_with_data_by_qid_db(
+                cursor,
+                list(dict.fromkeys(selected_qids)),
+                language,
+            )
 
         # Check for ambiguity and build results
         results: Dict[str, Optional[dict]] = {}
         for label in normalized:
-            items = items_by_label.get(label, [])
-            if len(items) > 1:
-                qids = [qid for qid, _ in items]
-                if not allow_ambiguous:
-                    raise ValueError(
-                        f"Ambiguous match: Multiple items ({qids}) have the label "
-                        f"'{label}'. Use description or statement to disambiguate."
-                    )
-                # Use first match to continue processing
-                item_qid, item_json_text = items[0]
-                results[label] = self._build_item_entity(
-                    item_qid, item_json_text, language, fallback_label=label
-                )
-            elif len(items) == 1:
-                item_qid, item_json_text = items[0]
-                results[label] = self._build_item_entity(
-                    item_qid, item_json_text, language, fallback_label=label
-                )
-            else:
+            qid = selected_qid_by_label.get(label)
+            if not qid:
                 results[label] = None
+                continue
+            item = items_by_qid.get(qid)
+            results[label] = item or self._create_empty_item(qid, label, language)
 
         return results
 
