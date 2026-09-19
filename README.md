@@ -301,7 +301,6 @@ Notation:
     "datatype:" <datatype>
     [ "id:" <property-id> ]
     [ "aliases:" <string-list> ]
-    [ "constraints:" <schema-mapping> ]
 
 <item> ::=
     "- label:" <string>
@@ -338,6 +337,9 @@ Notation:
 
 <value> ::= <string> | <number> | <boolean> | "null" | <schema-mapping>
 ```
+
+Note that there is an additional production `[ "constraints:" <schema-mapping> ]` for properties, but this is not implemented. It is a placeholder to specify [WikibaseQualityConstraints](https://www.mediawiki.org/wiki/Extension:WikibaseQualityConstraints) in future.
+
 ## Mapping specification
 
 ```ebnf
