@@ -350,26 +350,47 @@ class MappingProcessor:
         dataframe: pd.DataFrame,
         statements: list,
         context: MappingContext,
-    ) -> tuple[set[str], dict[str, set[tuple[str, str]]]]:
+    ) -> tuple[
+        set[str],
+        dict[str, set[tuple[str | None, str]]],
+        set[tuple[str | None, str]],
+    ]:
         """Collect wikibase-item lookups needed for value resolution."""
+
         label_only: set[str] = set()
-        unique_keys_by_property: dict[str, set[tuple[str, str]]] = {}
+        unique_keys_by_property: dict[
+            str, set[tuple[str | None, str]]
+        ] = {}
+        label_description_keys: set[tuple[str | None, str]] = set()
 
         for statement in self._iter_statement_tree(statements):
             datatype = context.get_property_datatype(statement.property)
+
             if datatype != "wikibase-item":
                 continue
 
-            l_only, u_keys = self.value_resolver.extract_item_lookups(
-                statement.value, dataframe
+            l_only, u_keys, ld_keys = (
+                self.value_resolver.extract_item_lookups(
+                    statement.value, dataframe
+                )
             )
+
             label_only.update(l_only)
+            label_description_keys.update(ld_keys)
+
             for lbl, prop_label, val in u_keys:
                 if not prop_label or val is None:
                     continue
-                unique_keys_by_property.setdefault(prop_label, set()).add((lbl, val))
 
-        return label_only, unique_keys_by_property
+                unique_keys_by_property.setdefault(
+                    prop_label, set()
+                ).add((lbl, val))
+
+        return (
+            label_only,
+            unique_keys_by_property,
+            label_description_keys,
+        )
 
     @staticmethod
     def _normalize_optional_value(value: object) -> object | None:
@@ -477,15 +498,27 @@ class MappingProcessor:
         if not mapping.statements:
             return
 
-        label_only, unique_keys = self._collect_item_lookups(
-            dataframe,
-            mapping.statements,
-            context,
+        label_only, unique_keys, label_description_keys = (
+            self._collect_item_lookups(
+                dataframe,
+                mapping.statements,
+                context,
+            )
         )
+
         if label_only:
             context.ensure_qids_for_labels(label_only)
+
+        if label_description_keys:
+            context.ensure_qids_for_labels_and_descriptions(
+                label_description_keys
+            )
+
         for prop_label, keys in unique_keys.items():
-            property_id, datatype = context.get_property_info(prop_label)
+            property_id, datatype = context.get_property_info(
+                prop_label
+            )
+
             if property_id:
                 context.ensure_qids_for_unique_keys(
                     keys,

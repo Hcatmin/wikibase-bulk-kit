@@ -40,10 +40,10 @@ class ItemDefinition(BaseModel):
 
     Search modes (determined automatically):
     - label only: Search by label, raises error if ambiguous (multiple matches)
-    - label + description: Search by label and description (unique combination)
-    - label + snak: Search by label and property-value pair (snak)
+    - description: Search by label and description (unique combination)
+    - snak: Search by label and property-value pair (snak)
     """
-    label: str = Field(..., description="Label template (required)")
+    label: str = Field(..., description="Label template")
     description: str | None = Field(
         None, description="Description template for label+description search"
     )
@@ -62,7 +62,22 @@ class ItemDefinition(BaseModel):
 
 class ValueDefinition(BaseModel):
     label: str | None = None
+    description: str | None = None
     snak: SnakMatcher | None = None
+
+    @model_validator(mode="after")
+    def validate_matcher(self) -> ValueDefinition:
+        if self.description is not None and self.snak is not None:
+            raise ValueError(
+                "Description and snak cannot be combined"
+            )
+
+        if not (self.label or self.description or self.snak):
+            raise ValueError(
+                "At least one matcher must be specified"
+            )
+
+        return self
     
 class StatementDefinition(BaseModel):
     property: str = Field(..., description="Property label")

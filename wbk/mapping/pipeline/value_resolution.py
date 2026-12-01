@@ -52,6 +52,9 @@ class ValueResolver:
         if value_definition.snak and value_definition.snak.value:
             columns.extend(self._extract_template_columns(value_definition.snak.value))
             columns.append(value_definition.snak.value)
+        if value_definition.description:
+            columns.extend(self._extract_template_columns(value_definition.description))
+            columns.append(value_definition.description)
         return columns
 
     def _extract_columns_from_dict(self, value_spec: dict[str, Any]) -> list[str]:
@@ -69,28 +72,30 @@ class ValueResolver:
         self,
         value_spec: ValueSpec | None,
         dataframe: pd.DataFrame | None = None,
-    ) -> tuple[Set[str], Set[Tuple[str | None, str, str]]]:
+    ) -> tuple[Set[str], Set[Tuple[str | None, str, str]], Set[Tuple[str | None, str]]]:
         """
         Collect label-only and unique-key-based lookup requests for wikibase-item values.
 
         Returns:
-            (label_only, unique_keys) where:
+            (label_only, unique_keys, label_description_keys) where:
             - label_only: set of labels to resolve by label only
             - unique_keys: set of tuples (label, unique_property_label, unique_value)
+            - label_description_keys: set of (optional label, description) pairs
         """
         label_only: set[str] = set()
         unique_keys: set[tuple[str | None, str, str]] = set()
+        label_description_keys: set[tuple[str | None, str]] = set()
 
-        if value_spec is None:
-            return label_only, unique_keys
+        if value_spec is not None:
+            self._extract_item_lookups_into(
+                value_spec,
+                dataframe,
+                label_only,
+                unique_keys,
+                label_description_keys,
+            )
 
-        self._extract_item_lookups_into(
-            value_spec,
-            dataframe,
-            label_only,
-            unique_keys,
-        )
-        return label_only, unique_keys
+        return label_only, unique_keys, label_description_keys
 
     def _add_labels_from_series(
         self,
@@ -119,6 +124,7 @@ class ValueResolver:
         dataframe: pd.DataFrame | None,
         label_only: set[str],
         unique_keys: set[tuple[str | None, str, str]],
+        label_description_keys: set[tuple[str | None, str]]
     ) -> None:
         if isinstance(value_spec, ValueDefinition):
             self._extract_item_lookups_from_value_definition(
@@ -126,6 +132,7 @@ class ValueResolver:
                 dataframe,
                 label_only,
                 unique_keys,
+                label_description_keys,
             )
             return
 
@@ -151,6 +158,7 @@ class ValueResolver:
                 dataframe,
                 label_only,
                 unique_keys,
+                label_description_keys,
             )
 
     def _extract_item_lookups_from_value_definition(
@@ -159,7 +167,16 @@ class ValueResolver:
         dataframe: pd.DataFrame | None,
         label_only: set[str],
         unique_keys: set[tuple[str | None, str, str]],
+        label_description_keys: set[tuple[str | None, str]]
     ) -> None:
+        if value_definition.description is not None:
+            label_description_keys.update(
+                self._extract_label_description_pairs(
+                    value_definition,
+                    dataframe,
+                )
+            )
+            return
         labels: set[str | None] = set(self._add_labels_from_series(value_definition.label, dataframe))
         if not value_definition.snak:
             label_only.update(label for label in labels if label)
@@ -183,6 +200,66 @@ class ValueResolver:
                             value,
                         )
                     )
+
+    def _extract_label_description_pairs(
+        self,
+        value_definition: ValueDefinition,
+        dataframe: pd.DataFrame | None,
+    ) -> set[tuple[str | None, str]]:
+
+        pairs: set[tuple[str | None, str]] = set()
+
+        label_template = value_definition.label
+        desc_template = value_definition.description
+
+        if desc_template is None:
+            return pairs
+
+        columns = set(
+            self._extract_template_columns(label_template or "")
+            + self._extract_template_columns(desc_template)
+        )
+
+        if dataframe is not None and dataframe.empty:
+            return pairs
+
+        if not columns or dataframe is None:
+            rows = [pd.Series(dtype=object)]
+        else:
+            available_columns = [
+                col for col in columns
+                if col in dataframe.columns
+            ]
+
+            rows = (
+                row
+                for _, row in dataframe[available_columns]
+                .drop_duplicates()
+                .iterrows()
+            )
+
+        for row in rows:
+            label = (
+                self._render_template(label_template, row)
+                if label_template is not None
+                else None
+            )
+
+            desc = self._render_template(desc_template, row)
+
+            if label_template is not None:
+                if not label or not label.strip():
+                    continue
+
+            if not desc or not desc.strip():
+                continue
+
+            pairs.add((
+                label.strip() if label is not None else None,
+                desc.strip(),
+            ))
+
+        return pairs
 
     def _extract_item_lookups_from_string(
         self,
@@ -214,6 +291,7 @@ class ValueResolver:
         dataframe: pd.DataFrame | None,
         label_only: set[str],
         unique_keys: set[tuple[str | None, str, str]],
+        label_description_keys: set[tuple[str | None, str]],
     ) -> None:
         for value_spec in value_specs:
             self._extract_item_lookups_into(
@@ -221,6 +299,7 @@ class ValueResolver:
                 dataframe,
                 label_only,
                 unique_keys,
+                label_description_keys,
             )
 
     def resolve(
@@ -277,6 +356,18 @@ class ValueResolver:
         )
         if value_definition.label is not None and not label_value:
             return None
+        if value_definition.description is not None:
+            description_value = self._render_template(
+                value_definition.description, row
+            )
+
+            if not description_value:
+                return None
+
+            return context.get_qid_by_label_and_description(
+                label_value,
+                description_value,
+            )
         if value_definition.snak:
             unique_value = self._render_template(value_definition.snak.value, row)
             return context.get_qid_by_unique_key(

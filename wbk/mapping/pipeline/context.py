@@ -33,8 +33,8 @@ class SearchQidCache:
 
     by_label: dict[str, str] = field(default_factory=dict)
     label_miss: set[str] = field(default_factory=set)
-    by_label_desc: dict[tuple[str, str], str] = field(default_factory=dict)
-    label_desc_miss: set[tuple[str, str]] = field(default_factory=set)
+    by_label_desc: dict[tuple[str | None, str], str] = field(default_factory=dict)
+    label_desc_miss: set[tuple[str | None, str]] = field(default_factory=set)
     by_snak: dict[tuple[str | None, str, str], str] = field(default_factory=dict)
     snak_miss: set[tuple[str | None, str, str]] = field(default_factory=set)
 
@@ -167,7 +167,7 @@ class MappingContext:
     @staticmethod
     def _cache_lookup_results(
         keys: Iterable[CacheKeyT],
-        found_qids: dict[CacheKeyT, str],
+        found_qids: dict[CacheKeyT, str | None],
         hit_cache: dict[CacheKeyT, str],
         miss_cache: set[CacheKeyT],
     ) -> None:
@@ -183,11 +183,16 @@ class MappingContext:
     def _normalize_label_desc_pair(
         label: str | None,
         description: str | None,
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str | None, str] | None:
+
         norm_label = MappingContext._normalize_term(label)
         norm_desc = MappingContext._normalize_term(description)
-        if not norm_label or not norm_desc:
+
+        if not norm_desc or (
+            label is not None and not norm_label
+        ):
             return None
+
         return norm_label, norm_desc
 
     @staticmethod
@@ -330,10 +335,10 @@ class MappingContext:
 
     def ensure_qids_for_labels_and_descriptions(
         self,
-        pairs: Iterable[Tuple[str, str]],
+        pairs: Iterable[Tuple[str | None, str]],
     ) -> None:
-        """Populate qid cache for label + description combinations."""
-        normalized_pairs: List[Tuple[str, str]] = []
+        """Populate qid cache for label (optional) + description combinations."""
+        normalized_pairs: List[Tuple[str | None, str]] = []
         for label, desc in pairs:
             normalized = self._normalize_label_desc_pair(label, desc)
             if normalized:
@@ -397,7 +402,7 @@ class MappingContext:
         label: str | None,
         description: str | None,
     ) -> str | None:
-        """Return qid for a label + description combination."""
+        """Return qid for a label (optional) + description combination."""
         cache_key = self._normalize_label_desc_pair(label, description)
         if not cache_key:
             return None

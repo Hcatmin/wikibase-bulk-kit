@@ -52,10 +52,6 @@ class RaiseWikibaseBackend(BackendStrategy):
             return None
         return text
 
-    @staticmethod
-    def _escape_label(value: str) -> str:
-        return value.replace("'", "\\'")
-
     def _normalize_unique_value(
         self,
         value: Any | None,
@@ -252,7 +248,7 @@ class RaiseWikibaseBackend(BackendStrategy):
             pair_indices.setdefault((label_norm, None), []).append(i)
 
         if label_desc_pairs:
-            found_pairs = self._find_qids_by_label_and_description(label_desc_pairs)
+            found_pairs = self._find_qids_by_label_and_description(label_desc_pairs, language=language)
             for pair, qid in found_pairs.items():
                 for idx in pair_indices.get(pair, []):
                     idx_to_qid[idx] = qid
@@ -322,7 +318,7 @@ class RaiseWikibaseBackend(BackendStrategy):
         if not label_norm:
             return None
         with self._db_cursor() as cursor:
-            return self._select_qid_by_label(cursor, self._escape_label(label_norm))
+            return self._select_qid_by_label(cursor, label_norm)
 
     def get_qid_by_label_and_description(
         self,
@@ -336,8 +332,8 @@ class RaiseWikibaseBackend(BackendStrategy):
         with self._db_cursor() as cursor:
             return self._select_qid_by_label_and_description(
                 cursor,
-                self._escape_label(label_norm),
-                self._escape_label(desc_norm),
+                label_norm,
+                desc_norm,
             )
 
     def get_item_by_label(
@@ -421,7 +417,7 @@ class RaiseWikibaseBackend(BackendStrategy):
 
         results: Dict[str, Optional[str]] = {}
         for text, item_id in rows:
-            label_text = _decode_text(text).replace("\\'", "'")
+            label_text = _decode_text(text)
             results[label_text] = f"Q{item_id}"
         return results
 
@@ -455,7 +451,7 @@ class RaiseWikibaseBackend(BackendStrategy):
             return []
 
         return [
-            (_decode_text(label_text).replace("\\'", "'"), _decode_text(qid_text))
+            (_decode_text(label_text), _decode_text(qid_text))
             for label_text, qid_text in rows
         ]
 
@@ -530,9 +526,8 @@ class RaiseWikibaseBackend(BackendStrategy):
             return {}
 
         normalized = list(dict.fromkeys(normalized))
-        sanitized = [self._escape_label(lbl) for lbl in normalized]
         with self._db_cursor() as cursor:
-            return self._bulk_find_items_db(cursor, sanitized)
+            return self._bulk_find_items_db(cursor, normalized)
 
     def _bulk_fetch_item_json_by_qid_db(
         self,
@@ -545,13 +540,18 @@ class RaiseWikibaseBackend(BackendStrategy):
 
         placeholders = ",".join(["%s"] * len(qids))
         query = f"""
-        SELECT
-            page.page_title as qid,
-            text.old_text as item_json
-        FROM page
-        LEFT JOIN text
-            ON text.old_id = page.page_latest
-        WHERE page.page_title IN ({placeholders})
+            SELECT
+                p.page_title AS qid,
+                t.old_text AS item_json
+            FROM page AS p
+            JOIN slots AS s
+                ON s.slot_revision_id = p.page_latest
+            JOIN content AS c
+                ON c.content_id = s.slot_content_id
+            JOIN text AS t
+                ON c.content_address = CONCAT('tt:', t.old_id)
+            WHERE p.page_namespace = 0
+              AND p.page_title IN ({placeholders})
         """
 
         try:
@@ -588,8 +588,7 @@ class RaiseWikibaseBackend(BackendStrategy):
             return []
 
         normalized = list(dict.fromkeys(normalized))
-        sanitized = [self._escape_label(lbl) for lbl in normalized]
-        label_qid_rows = self._bulk_find_label_qid_rows_db(cursor, sanitized)
+        label_qid_rows = self._bulk_find_label_qid_rows_db(cursor, normalized)
         if not label_qid_rows:
             return []
 
@@ -625,64 +624,147 @@ class RaiseWikibaseBackend(BackendStrategy):
         return results.get(qid)
 
     def _find_qids_by_label_and_description(
-        self, pairs: List[Tuple[str, str]]
+        self,
+        pairs: List[Tuple[str, str]],
+        language: str = "en",
+        allow_ambiguous: bool = False,
     ) -> Dict[Tuple[str, str], Optional[str]]:
-        if not pairs:
-            return {}
+        """Find QIDs by label and description in a given language."""
 
-        sanitized: List[Tuple[str, str]] = []
+        normalized: List[Tuple[str, str]] = []
+
         for label_value, description_value in pairs:
             label_norm = self._normalize_label(label_value)
             desc_norm = self._normalize_label(description_value)
-            if label_norm and desc_norm:
-                sanitized.append((self._escape_label(label_norm), self._escape_label(desc_norm)))
 
-        if not sanitized:
+            if label_norm and desc_norm:
+                normalized.append((label_norm, desc_norm))
+
+        normalized = list(dict.fromkeys(normalized))
+
+        if not normalized:
             return {}
 
-        placeholders = ",".join(["(%s, %s)"] * len(sanitized))
+        placeholders = ",".join(
+            ["(%s, %s)"] * len(normalized)
+        )
+
         params: List[str] = []
-        for label_text, description_text in sanitized:
+
+        for label_text, description_text in normalized:
             params.extend([label_text, description_text])
 
+        params.extend([language, language])
+
         query = f"""
-        SELECT 
-            labels.wbx_text as label_text,
-            descriptions.wbx_text as description_text,
-            label_terms.wbit_item_id as id
-        FROM wbt_item_terms AS label_terms
-        INNER JOIN wbt_term_in_lang AS label_lang
-            ON label_terms.wbit_term_in_lang_id = label_lang.wbtl_id
-        INNER JOIN wbt_text_in_lang AS label_text_lang
-            ON label_lang.wbtl_text_in_lang_id = label_text_lang.wbxl_id
-        INNER JOIN wbt_text AS labels
-            ON label_text_lang.wbxl_text_id = labels.wbx_id
-        INNER JOIN wbt_item_terms AS desc_terms
-            ON desc_terms.wbit_item_id = label_terms.wbit_item_id
-        INNER JOIN wbt_term_in_lang AS desc_lang
-            ON desc_terms.wbit_term_in_lang_id = desc_lang.wbtl_id
-        INNER JOIN wbt_text_in_lang AS desc_text_lang
-            ON desc_lang.wbtl_text_in_lang_id = desc_text_lang.wbxl_id
-        INNER JOIN wbt_text AS descriptions
-            ON desc_text_lang.wbxl_text_id = descriptions.wbx_id
-        WHERE label_lang.wbtl_type_id = 1
-          AND desc_lang.wbtl_type_id = 2
-          AND (labels.wbx_text, descriptions.wbx_text) IN ({placeholders})
+            SELECT
+                labels.wbx_text AS label_text,
+                descriptions.wbx_text AS description_text,
+                label_terms.wbit_item_id AS id
+            FROM wbt_item_terms AS label_terms
+            INNER JOIN wbt_term_in_lang AS label_lang
+                ON label_terms.wbit_term_in_lang_id = label_lang.wbtl_id
+            INNER JOIN wbt_text_in_lang AS label_text_lang
+                ON label_lang.wbtl_text_in_lang_id = label_text_lang.wbxl_id
+            INNER JOIN wbt_text AS labels
+                ON label_text_lang.wbxl_text_id = labels.wbx_id
+            INNER JOIN wbt_item_terms AS desc_terms
+                ON desc_terms.wbit_item_id = label_terms.wbit_item_id
+            INNER JOIN wbt_term_in_lang AS desc_lang
+                ON desc_terms.wbit_term_in_lang_id = desc_lang.wbtl_id
+            INNER JOIN wbt_text_in_lang AS desc_text_lang
+                ON desc_lang.wbtl_text_in_lang_id = desc_text_lang.wbxl_id
+            INNER JOIN wbt_text AS descriptions
+                ON desc_text_lang.wbxl_text_id = descriptions.wbx_id
+            WHERE label_lang.wbtl_type_id = 1
+              AND desc_lang.wbtl_type_id = 2
+              AND (labels.wbx_text, descriptions.wbx_text)
+                  IN ({placeholders})
+              AND label_text_lang.wbxl_language = %s
+              AND desc_text_lang.wbxl_language = %s
         """
 
-        results: Dict[Tuple[str, str], Optional[str]] = {}
         with self._db_cursor() as cursor:
-            try:
-                cursor.execute(query, params)
-                rows = cursor.fetchall()
-            except Exception as exc:
-                print(f"Error in label/description bulk search: {exc}")
-                return results
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+
+        matches: Dict[Tuple[str, str], set[str]] = {}
 
         for label_text, description_text, item_id in rows:
-            label_decoded = _decode_text(label_text).replace("\\'", "'")
-            desc_decoded = _decode_text(description_text).replace("\\'", "'")
-            results[(label_decoded, desc_decoded)] = f"Q{item_id}"
+            key = (
+                _decode_text(label_text),
+                _decode_text(description_text),
+            )
+
+            matches.setdefault(key, set()).add(f"Q{item_id}")
+
+        results: Dict[Tuple[str, str], Optional[str]] = {}
+
+        for pair in normalized:
+            qids = sorted(matches.get(pair, set()))
+
+            if len(qids) > 1 and not allow_ambiguous:
+                raise ValueError(
+                    f"Ambiguous match: Multiple items ({qids}) "
+                    f"have label '{pair[0]}' and "
+                    f"description '{pair[1]}'"
+                )
+
+            results[pair] = qids[0] if qids else None
+
+        return results
+        
+    def _find_qids_by_description(
+        self,
+        descriptions: List[str],
+        language: str = "en",
+        allow_ambiguous: bool = False,
+    ) -> Dict[str, Optional[str]]:
+        if not descriptions:
+            return {}
+
+        descriptions = list(dict.fromkeys(descriptions))
+        placeholders = ",".join(["%s"] * len(descriptions))
+
+        query = f"""
+                SELECT
+                    t.wbx_text,
+                    CONCAT('Q', it.wbit_item_id)
+                FROM wbt_text AS t
+                JOIN wbt_text_in_lang AS tl
+                    ON tl.wbxl_text_id = t.wbx_id
+                JOIN wbt_term_in_lang AS term
+                    ON term.wbtl_text_in_lang_id = tl.wbxl_id
+                JOIN wbt_item_terms AS it
+                    ON it.wbit_term_in_lang_id = term.wbtl_id
+                WHERE t.wbx_text IN ({placeholders})
+                  AND tl.wbxl_language = %s
+                  AND term.wbtl_type_id = 2
+        """
+
+        with self._db_cursor() as cursor:
+            cursor.execute(query, [*descriptions, language])
+            rows = cursor.fetchall()
+
+        matches: Dict[str, set[str]] = {}
+
+        for desc, qid in rows:
+            matches.setdefault(
+                _decode_text(desc), set()
+            ).add(_decode_text(qid))
+
+        results: Dict[str, Optional[str]] = {}
+
+        for desc in descriptions:
+            qids = sorted(matches.get(desc, set()))
+
+            if len(qids) > 1 and not allow_ambiguous:
+                raise ValueError(
+                    f"Ambiguous match: Multiple items ({qids}) "
+                    f"have description '{desc}'"
+                )
+
+            results[desc] = qids[0] if qids else None
 
         return results
 
@@ -744,7 +826,7 @@ class RaiseWikibaseBackend(BackendStrategy):
         normalized = list(dict.fromkeys(normalized))
         with self._db_cursor() as cursor:
             rows = self._bulk_find_label_qid_rows_db(
-                cursor, [self._escape_label(lbl) for lbl in normalized]
+                cursor, normalized
             )
 
         qids_by_label: Dict[str, List[str]] = {}
@@ -765,24 +847,52 @@ class RaiseWikibaseBackend(BackendStrategy):
 
     def find_qids_by_labels_and_descriptions(
         self,
-        pairs: List[Tuple[str, str]],
+        pairs: List[Tuple[Optional[str], str]],
         language: str = "en",
-    ) -> Dict[Tuple[str, str], Optional[str]]:
-        """Find QIDs for label+description pairs without loading item JSON."""
-        if not pairs:
-            return {}
+        allow_ambiguous: bool = False,
+    ) -> Dict[Tuple[Optional[str], str], Optional[str]]:
 
-        normalized_pairs: List[Tuple[str, str]] = []
+        labelled_pairs: List[Tuple[str, str]] = []
+        descriptions: List[str] = []
+
         for label, desc in pairs:
             norm_label = self._normalize_label(label)
             norm_desc = self._normalize_label(desc)
-            if norm_label and norm_desc:
-                normalized_pairs.append((norm_label, norm_desc))
 
-        if not normalized_pairs:
-            return {}
+            if not norm_desc:
+                continue
 
-        return self._find_qids_by_label_and_description(normalized_pairs)
+            if label is None:
+                descriptions.append(norm_desc)
+            elif norm_label is not None:
+                labelled_pairs.append((norm_label, norm_desc))
+
+        results: Dict[
+            Tuple[Optional[str], str], Optional[str]
+        ] = {}
+
+        if labelled_pairs:
+            results.update(
+                self._find_qids_by_label_and_description(
+                    labelled_pairs,
+                    language=language,
+                    allow_ambiguous=allow_ambiguous,
+                )
+            )
+
+        if descriptions:
+            found = self._find_qids_by_description(
+                descriptions,
+                language=language,
+                allow_ambiguous=allow_ambiguous,
+            )
+
+            results.update({
+                (None, desc): qid
+                for desc, qid in found.items()
+            })
+
+        return results
 
     def _find_matches_by_snak(
         self,
@@ -913,7 +1023,7 @@ class RaiseWikibaseBackend(BackendStrategy):
         with self._db_cursor() as cursor:
             # First get all label -> qid matches using indexed term tables only.
             rows = self._bulk_find_label_qid_rows_db(
-                cursor, [self._escape_label(lbl) for lbl in normalized]
+                cursor, normalized
             )
 
             # Group items by label for ambiguity handling before loading JSON blobs.
@@ -956,53 +1066,31 @@ class RaiseWikibaseBackend(BackendStrategy):
 
     def find_items_by_labels_and_descriptions(
         self,
-        pairs: List[Tuple[str, str]],
+        pairs: List[Tuple[Optional[str], str]],
         language: str = "en",
-    ) -> Dict[Tuple[str, str], Optional[dict]]:
-        """Find items by label + description pair.
+        allow_ambiguous: bool = False,
+    ) -> Dict[Tuple[Optional[str], str], Optional[dict]]:
+        """Find items by description, optionally constrained by a label."""
 
-        Label + description is unique in Wikibase, so no ambiguity is possible.
+        qid_results = self.find_qids_by_labels_and_descriptions(
+            pairs,
+            language=language,
+            allow_ambiguous=allow_ambiguous,
+        )
 
-        Args:
-            pairs: List of (label, description) tuples.
-            language: Language code for fallback labels.
+        qids_to_load = list({
+            qid for qid in qid_results.values() if qid
+        })
 
-        Returns:
-            Dict mapping (label, description) -> item entity or None.
-        """
-        if not pairs:
-            return {}
-
-        # Normalize pairs
-        normalized_pairs: List[Tuple[str, str]] = []
-        for label, desc in pairs:
-            norm_label = self._normalize_label(label)
-            norm_desc = self._normalize_label(desc)
-            if norm_label and norm_desc:
-                normalized_pairs.append((norm_label, norm_desc))
-
-        if not normalized_pairs:
-            return {}
-
-        # Get QIDs for label+description pairs
-        qid_results = self._find_qids_by_label_and_description(normalized_pairs)
-
-        # Load full item data for found QIDs
-        qids_to_load = [qid for qid in qid_results.values() if qid]
         items_by_qid: Dict[str, dict] = {}
+
         if qids_to_load:
             with self._db_cursor() as cursor:
                 items_by_qid = self._bulk_find_items_with_data_by_qid_db(
-                    cursor, list(set(qids_to_load)), language
+                    cursor, qids_to_load, language
                 )
 
-        # Build results
-        results: Dict[Tuple[str, str], Optional[dict]] = {}
-        for pair in normalized_pairs:
-            qid = qid_results.get(pair)
-            if qid and qid in items_by_qid:
-                results[pair] = items_by_qid[qid]
-            else:
-                results[pair] = None
-
-        return results
+        return {
+            pair: copy.deepcopy(items_by_qid.get(qid))
+            for pair, qid in qid_results.items()
+        }
