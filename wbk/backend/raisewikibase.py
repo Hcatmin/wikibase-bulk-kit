@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import hashlib
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,7 +26,8 @@ class RaiseWikibaseBackend(BackendStrategy):
     """Backend strategy using RaiseWikibase for optimized bulk operations."""
 
     def __init__(self):
-        pass
+        self._failed_snak_indexes: set[str] = set()
+        
 
     @contextmanager
     def _db_cursor(self):
@@ -923,7 +925,14 @@ class RaiseWikibaseBackend(BackendStrategy):
         with self._db_cursor() as cursor:
             rows = self._fetch_items_with_data(cursor, labels, language=language)
             if None in lookup:
-                rows.extend(self._fetch_items_by_property(cursor, property_id))
+                rows.extend(
+                    self._fetch_items_by_snak(
+                        cursor,
+                        property_id,
+                        property_datatype,
+                        lookup[None],
+                    )
+                )
 
         # Index matches by QID to avoid counting duplicate rows as ambiguity.
         matches: Dict[Tuple[Optional[str], str], Dict[str, dict]] = {}
@@ -1094,3 +1103,157 @@ class RaiseWikibaseBackend(BackendStrategy):
             pair: copy.deepcopy(items_by_qid.get(qid))
             for pair, qid in qid_results.items()
         }
+        
+    def _ensure_snak_index(
+        self,
+        cursor,
+        property_id: str,
+    ) -> bool:
+        if property_id in self._failed_snak_indexes:
+            return False
+
+        if (
+            not property_id.startswith("P")
+            or not property_id[1:].isdigit()
+        ):
+            return False
+
+        column = f"wbk_snak_{property_id.lower()}"
+        index = f"wbk_idx_snak_{property_id.lower()}"
+
+        try:
+            cursor.execute(
+                """
+                SELECT 1
+                FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'text'
+                  AND INDEX_NAME = %s
+                  AND COLUMN_NAME = %s
+                  AND SEQ_IN_INDEX = 1
+                """,
+                (index, column),
+            )
+
+            if cursor.fetchone():
+                return True
+
+            print(
+                f"Creating snak index for {property_id}. "
+                "This may take some time and only works "
+                "for single-valued properties...",
+                flush=True,
+            )
+
+            cursor.execute(f"""
+                    ALTER TABLE text
+                    ADD COLUMN IF NOT EXISTS {column} BINARY(32)
+                    GENERATED ALWAYS AS (
+                        CASE
+                            WHEN JSON_VALID(old_text) THEN
+                                UNHEX(SHA2(
+                                    TRIM(JSON_UNQUOTE(JSON_EXTRACT(
+                                        old_text,
+                                        '$.claims.{property_id}[0].mainsnak.datavalue.value'
+                                    ))),
+                                    256
+                                ))
+                            ELSE NULL
+                        END
+                    ) VIRTUAL,
+                    ADD INDEX IF NOT EXISTS {index} ({column})
+            """)
+
+            print(
+                f"Snak index for {property_id} created.",
+                flush=True,
+            )
+
+            return True
+
+        except Exception as exc:
+            print(
+                f"Could not create or access snak index "
+                f"for {property_id}: {exc}. "
+                "Falling back to JSON scan.",
+                flush=True,
+            )
+            
+            self._failed_snak_indexes.add(property_id)
+
+            return False
+
+
+    def _fetch_items_by_indexed_snak(
+        self,
+        cursor,
+        property_id: str,
+        values: set[str],
+    ):
+
+        if not values:
+            return []
+
+        column = f"wbk_snak_{property_id.lower()}"
+
+        hashes = list({
+            hashlib.sha256(value.encode("utf-8")).digest()
+            for value in values
+        })
+
+        placeholders = ",".join(["%s"] * len(hashes))
+
+        query = f"""
+            SELECT
+                p.page_title,
+                t.old_text
+            FROM text AS t
+            JOIN content AS c
+                ON c.content_address = CONCAT('tt:', t.old_id)
+            JOIN slots AS s
+                ON s.slot_content_id = c.content_id
+            JOIN page AS p
+                ON p.page_latest = s.slot_revision_id
+            WHERE t.{column} IN ({placeholders})
+              AND p.page_namespace = 0
+              AND p.page_title REGEXP '^Q[0-9]+$'
+        """
+
+        cursor.execute(query, hashes)
+
+        return [
+            (None, _decode_text(qid), item_json)
+            for qid, item_json in cursor.fetchall()
+        ]
+        
+    def _fetch_items_by_snak(
+        self,
+        cursor,
+        property_id: str,
+        property_datatype: Optional[str],
+        values: set[str],
+    ):
+
+        if property_datatype in {"string", "external-id"}:
+
+            if self._ensure_snak_index(cursor, property_id):
+                try:
+                    return self._fetch_items_by_indexed_snak(
+                        cursor,
+                        property_id,
+                        values,
+                    )
+
+                except Exception as exc:
+                    self._failed_snak_indexes.add(property_id)
+                    print(
+                        f"Indexed lookup failed for "
+                        f"{property_id}: {exc}. "
+                        "Falling back to JSON scan.",
+                        flush=True,
+                    )
+
+        return self._fetch_items_by_property(
+            cursor,
+            property_id,
+        )
