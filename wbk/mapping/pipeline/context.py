@@ -35,8 +35,8 @@ class SearchQidCache:
     label_miss: set[str] = field(default_factory=set)
     by_label_desc: dict[tuple[str, str], str] = field(default_factory=dict)
     label_desc_miss: set[tuple[str, str]] = field(default_factory=set)
-    by_snak: dict[tuple[str, str, str], str] = field(default_factory=dict)
-    snak_miss: set[tuple[str, str, str]] = field(default_factory=set)
+    by_snak: dict[tuple[str | None, str, str], str] = field(default_factory=dict)
+    snak_miss: set[tuple[str | None, str, str]] = field(default_factory=set)
 
     def clear_misses(self) -> None:
         self.label_miss.clear()
@@ -195,19 +195,19 @@ class MappingContext:
         label: str | None,
         value: str | None,
         property_datatype: str | None,
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str | None, str] | None:
         norm_label = MappingContext._normalize_term(label)
         norm_value = MappingContext._normalize_unique_value(value, property_datatype)
-        if not norm_label or not norm_value:
+        if not norm_value or (label is not None and not norm_label):
             return None
         return norm_label, norm_value
 
     @staticmethod
     def _snak_cache_key(
-        label: str,
-        property_id: str | None,
+        label: str | None,
+        property_id: str,
         value: str,
-    ) -> tuple[str, str | None, str]:
+    ) -> tuple[str | None, str, str]:
         return (label, property_id, value)
 
     def ensure_qids_for_labels(self, labels: Iterable[str]) -> None:
@@ -248,7 +248,7 @@ class MappingContext:
 
     def ensure_qids_for_unique_keys(
         self,
-        keys: Iterable[Tuple[str, str]],
+        keys: Iterable[Tuple[str | None, str]],
         property_id: str,
         property_datatype: str | None,
         allow_ambiguous: bool = False,
@@ -263,16 +263,16 @@ class MappingContext:
 
     def ensure_qids_for_snaks(
         self,
-        keys: Iterable[Tuple[str, str]],
+        keys: Iterable[Tuple[str | None, str]],
         property_id: str,
         property_datatype: str | None,
         allow_ambiguous: bool = False,
     ) -> None:
-        """Populate qid cache for label + snak (property-value) combinations."""
+        """Populate qid cache for label (optional) + snak (property-value) combinations."""
         if not property_id:
             return
 
-        normalized_keys: list[tuple[str, str]] = []
+        normalized_keys: list[tuple[str | None, str]] = []
         for label, value in keys:
             normalized = self._normalize_snak_pair(label, value, property_datatype)
             if normalized:
@@ -311,12 +311,12 @@ class MappingContext:
 
     def get_qids_for_snaks_from_cache(
         self,
-        keys: Iterable[Tuple[str, str]],
+        keys: Iterable[Tuple[str | None, str]],
         property_id: str,
         property_datatype: str | None,
-    ) -> dict[tuple[str, str], str]:
-        """Return cached qids for label+snak keys using normalized values."""
-        found: dict[tuple[str, str], str] = {}
+    ) -> dict[tuple[str | None, str], str]:
+        """Return cached qids for label (optional) + snak keys using normalized values."""
+        found: dict[tuple[str | None, str], str] = {}
         for label, value in keys:
             normalized = self._normalize_snak_pair(label, value, property_datatype)
             if not normalized:

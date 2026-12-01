@@ -69,7 +69,7 @@ class ValueResolver:
         self,
         value_spec: ValueSpec | None,
         dataframe: pd.DataFrame | None = None,
-    ) -> tuple[Set[str], Set[Tuple[str, str, str]]]:
+    ) -> tuple[Set[str], Set[Tuple[str | None, str, str]]]:
         """
         Collect label-only and unique-key-based lookup requests for wikibase-item values.
 
@@ -79,7 +79,7 @@ class ValueResolver:
             - unique_keys: set of tuples (label, unique_property_label, unique_value)
         """
         label_only: set[str] = set()
-        unique_keys: set[tuple[str, str, str]] = set()
+        unique_keys: set[tuple[str | None, str, str]] = set()
 
         if value_spec is None:
             return label_only, unique_keys
@@ -118,7 +118,7 @@ class ValueResolver:
         value_spec: ValueSpec,
         dataframe: pd.DataFrame | None,
         label_only: set[str],
-        unique_keys: set[tuple[str, str, str]],
+        unique_keys: set[tuple[str | None, str, str]],
     ) -> None:
         if isinstance(value_spec, ValueDefinition):
             self._extract_item_lookups_from_value_definition(
@@ -158,9 +158,9 @@ class ValueResolver:
         value_definition: ValueDefinition,
         dataframe: pd.DataFrame | None,
         label_only: set[str],
-        unique_keys: set[tuple[str, str, str]],
+        unique_keys: set[tuple[str | None, str, str]],
     ) -> None:
-        labels = self._add_labels_from_series(value_definition.label, dataframe)
+        labels: set[str | None] = set(self._add_labels_from_series(value_definition.label, dataframe))
         if not value_definition.snak:
             label_only.update(label for label in labels if label)
             return
@@ -169,9 +169,13 @@ class ValueResolver:
             value_definition.snak.value,
             dataframe,
         )
-        for label in labels or {None}:
+        
+        if value_definition.label is None:
+            labels = {None}
+        
+        for label in labels:
             for value in values:
-                if label and value:
+                if value:
                     unique_keys.add(
                         (
                             label,
@@ -209,7 +213,7 @@ class ValueResolver:
         value_specs: list[Any],
         dataframe: pd.DataFrame | None,
         label_only: set[str],
-        unique_keys: set[tuple[str, str, str]],
+        unique_keys: set[tuple[str | None, str, str]],
     ) -> None:
         for value_spec in value_specs:
             self._extract_item_lookups_into(
@@ -271,6 +275,8 @@ class ValueResolver:
             if value_definition.label
             else None
         )
+        if value_definition.label is not None and not label_value:
+            return None
         if value_definition.snak:
             unique_value = self._render_template(value_definition.snak.value, row)
             return context.get_qid_by_unique_key(

@@ -264,6 +264,44 @@ class RaiseWikibaseBackend(BackendStrategy):
                     idx_to_qid[idx] = qid
 
         return idx_to_qid
+        
+    def _fetch_items_by_property(
+        self,
+        cursor,
+        property_id: str,
+    ):
+        """Fetch current item JSON for items containing the specified property.
+
+        This scans entity content rather than using an indexed WDQS lookup.
+        """
+        query = """
+            SELECT
+                p.page_title,
+                t.old_text
+            FROM page AS p
+            JOIN slots AS s
+                ON s.slot_revision_id = p.page_latest
+            JOIN content AS c
+                ON c.content_id = s.slot_content_id
+            JOIN text AS t
+                ON c.content_address = CONCAT('tt:', t.old_id)
+            WHERE p.page_namespace = 0
+              AND p.page_title REGEXP '^Q[0-9]+$'
+              AND JSON_VALID(t.old_text)
+              AND JSON_CONTAINS_PATH(
+                  t.old_text, 'one', %s
+              )
+        """
+
+        cursor.execute(
+            query,
+            [f'$.claims."{property_id}"']
+        )
+
+        return [
+            (None, _decode_text(qid), item_json)
+            for qid, item_json in cursor.fetchall()
+        ]
 
     def create_items(self, items: List[dict], language: str) -> List[str]:
         if not items:
@@ -746,176 +784,100 @@ class RaiseWikibaseBackend(BackendStrategy):
 
         return self._find_qids_by_label_and_description(normalized_pairs)
 
-    def find_qids_by_label_and_snak(
+    def _find_matches_by_snak(
         self,
-        keys: List[Tuple[str, Optional[str]]],
+        keys: List[Tuple[Optional[str], Optional[str]]],
         property_id: str,
         property_datatype: Optional[str] = None,
         language: str = "en",
         allow_ambiguous: bool = False,
-    ) -> Dict[Tuple[str, Optional[str]], Optional[str]]:
-        """Find QIDs by label+snak without building full item entities."""
-        if not keys:
-            return {}
+    ) -> Dict[Tuple[Optional[str], str], Tuple[str, dict]]:
+        """Resolve snaks, optionally constrained by a label.
 
-        normalized_keys: List[Tuple[str, str]] = []
+        Return normalized lookup keys mapped to (QID, parsed item JSON).
+        Unmatched keys are omitted. Only None denotes an omitted label.
+        """
+        lookup: Dict[Optional[str], set[str]] = {}
         for label, value in keys:
             norm_label = self._normalize_label(label)
             norm_value = self._normalize_unique_value(value, property_datatype)
-            if norm_label and norm_value:
-                normalized_keys.append((norm_label, norm_value))
+            if norm_value is not None and (
+                label is None or norm_label is not None
+            ):
+                lookup.setdefault(norm_label, set()).add(norm_value)
 
-        if not normalized_keys:
+        if not lookup:
             return {}
 
-        label_set = list(dict.fromkeys(label for label, _ in normalized_keys))
+        labels = [label for label in lookup if label is not None]
         with self._db_cursor() as cursor:
-            rows = self._fetch_items_with_data(
-                cursor, label_set, language=language
-            )
+            rows = self._fetch_items_with_data(cursor, labels, language=language)
+            if None in lookup:
+                rows.extend(self._fetch_items_by_property(cursor, property_id))
 
-        results: Dict[Tuple[str, Optional[str]], Optional[str]] = {}
-        lookup: Dict[str, List[str]] = {}
-        for label, value in normalized_keys:
-            lookup.setdefault(label, []).append(value)
-
-        matches_by_key: Dict[Tuple[str, str], List[str]] = {}
-        for label_text, item_qid, item_json_text in rows:
-            if not item_qid:
+        # Index matches by QID to avoid counting duplicate rows as ambiguity.
+        matches: Dict[Tuple[Optional[str], str], Dict[str, dict]] = {}
+        for label_text, qid, raw_json in rows:
+            if not qid or not raw_json:
+                continue
+            try:
+                item_json = json.loads(raw_json)
+                if not isinstance(item_json, dict):
+                    continue
+                claim_values = self._extract_claim_values(
+                    item_json, property_id, property_datatype
+                )
+            except (ValueError, TypeError, AttributeError) as exc:
+                print(f"Warning: Could not parse item JSON for {qid}: {exc}")
                 continue
 
-            claim_values: List[str] = []
-            try:
-                if item_json_text:
-                    claim_values = self._extract_claim_values(
-                        json.loads(item_json_text),
-                        property_id,
-                        property_datatype,
-                    )
-            except Exception:
-                claim_values = []
+            for value in lookup.get(label_text, set()).intersection(claim_values):
+                matches.setdefault((label_text, value), {})[qid] = item_json
 
-            expected_values = lookup.get(label_text, [])
-            for expected in expected_values:
-                if expected in claim_values:
-                    key = (label_text, expected)
-                    matches_by_key.setdefault(key, []).append(item_qid)
-                    results.setdefault(key, item_qid)
-
-        for key, qids in matches_by_key.items():
+        results: Dict[Tuple[Optional[str], str], Tuple[str, dict]] = {}
+        for key, candidates in matches.items():
+            qids = sorted(candidates)
             if len(qids) > 1 and not allow_ambiguous:
                 raise ValueError(
-                    f"Ambiguous match: Multiple items ({qids}) have label "
-                    f"'{key[0]}' and snak value '{key[1]}' for property "
-                    f"{property_id}"
+                    f"Ambiguous match: {qids} for label '{key[0]}' "
+                    f"and snak {property_id}='{key[1]}'"
                 )
-
+            qid = qids[0]
+            results[key] = (qid, candidates[qid])
         return results
+
+    def find_qids_by_label_and_snak(
+        self,
+        keys: List[Tuple[Optional[str], Optional[str]]],
+        property_id: str,
+        property_datatype: Optional[str] = None,
+        language: str = "en",
+        allow_ambiguous: bool = False,
+    ) -> Dict[Tuple[Optional[str], str], Optional[str]]:
+        """Find QIDs by snak, optionally constrained by a label."""
+        matches = self._find_matches_by_snak(
+            keys, property_id, property_datatype, language, allow_ambiguous
+        )
+        return {key: qid for key, (qid, _) in matches.items()}
 
     def find_items_by_label_and_snak(
         self,
-        keys: List[Tuple[str, Optional[str]]],
+        keys: List[Tuple[Optional[str], Optional[str]]],
         property_id: str,
         property_datatype: Optional[str] = None,
         language: str = "en",
         allow_ambiguous: bool = False,
-    ) -> Dict[Tuple[str, Optional[str]], Optional[dict]]:
-        """Find items by label + property-value (snak) pair.
-
-        Args:
-            keys: List of (label, snak_value) tuples.
-            property_id: The property ID to match against.
-            property_datatype: Optional datatype for value normalization.
-            language: Language code for fallback labels.
-            allow_ambiguous: If True, return first match when multiple items share
-                the same label+snak combination instead of raising.
-
-        Returns:
-            Dict mapping (label, snak_value) -> item entity or None.
-
-        Raises:
-            ValueError: If multiple items have the same label and snak value.
-        """
-        if not keys:
-            return {}
-
-        normalized_keys: List[Tuple[str, str]] = []
-        for label, value in keys:
-            norm_label = self._normalize_label(label)
-            norm_value = self._normalize_unique_value(value, property_datatype)
-            if norm_label and norm_value:
-                normalized_keys.append((norm_label, norm_value))
-
-        if not normalized_keys:
-            return {}
-
-        label_set = list(dict.fromkeys(label for label, _ in normalized_keys))
-        with self._db_cursor() as cursor:
-            rows = self._fetch_items_with_data(
-                cursor, label_set, language=language
-            )
-
-        results: Dict[Tuple[str, Optional[str]], Optional[dict]] = {}
-        lookup: Dict[str, List[str]] = {}
-        for label, value in normalized_keys:
-            lookup.setdefault(label, []).append(value)
-
-        # Track matches to detect ambiguity
-        matches_by_key: Dict[Tuple[str, str], List[str]] = {}
-
-        for label_text, item_qid, item_json_text in rows:
-            if not item_qid:
-                continue
-
-            claim_values = []
-            parsed_item_json: dict[str, Any] | None = None
-            try:
-                if item_json_text:
-                    parsed_item_json = json.loads(item_json_text)
-                    claim_values = self._extract_claim_values(
-                        parsed_item_json,
-                        property_id,
-                        property_datatype,
-                    )
-            except Exception:
-                claim_values = []
-                parsed_item_json = None
-
-            expected_values = lookup.get(label_text, [])
-            for expected in expected_values:
-                if expected in claim_values:
-                    key = (label_text, expected)
-                    matches_by_key.setdefault(key, []).append(item_qid)
-                    if key not in results:
-                        if parsed_item_json is not None:
-                            item_entity = self._build_item_entity_from_json(
-                                item_qid,
-                                parsed_item_json,
-                                language,
-                                fallback_label=label_text,
-                            )
-                        else:
-                            item_entity = self._build_item_entity(
-                                item_qid,
-                                item_json_text,
-                                language,
-                                fallback_label=label_text,
-                            )
-                        results[key] = copy.deepcopy(item_entity)
-
-        # Check for ambiguity
-        for key, qids in matches_by_key.items():
-            if len(qids) > 1:
-                if allow_ambiguous:
-                    # Keep first match already stored in results
-                    continue
-                raise ValueError(
-                    f"Ambiguous match: Multiple items ({qids}) have label "
-                    f"'{key[0]}' and snak value '{key[1]}' for property "
-                    f"{property_id}"
-                )
-
-        return results
+    ) -> Dict[Tuple[Optional[str], str], Optional[dict]]:
+        """Find item entities by snak, optionally constrained by a label."""
+        matches = self._find_matches_by_snak(
+            keys, property_id, property_datatype, language, allow_ambiguous
+        )
+        return {
+            key: copy.deepcopy(self._build_item_entity_from_json(
+                qid, item_json, language, fallback_label=key[0]
+            ))
+            for key, (qid, item_json) in matches.items()
+        }
 
     def find_items_by_labels(
         self,
