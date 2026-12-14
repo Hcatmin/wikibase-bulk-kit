@@ -283,7 +283,7 @@ class RaiseWikibaseBackend(BackendStrategy):
                 ON c.content_id = s.slot_content_id
             JOIN text AS t
                 ON c.content_address = CONCAT('tt:', t.old_id)
-            WHERE p.page_namespace = 0
+            WHERE p.page_namespace IN (0, 120)
               AND p.page_title REGEXP '^Q[0-9]+$'
               AND JSON_VALID(t.old_text)
               AND JSON_CONTAINS_PATH(
@@ -552,7 +552,7 @@ class RaiseWikibaseBackend(BackendStrategy):
                 ON c.content_id = s.slot_content_id
             JOIN text AS t
                 ON c.content_address = CONCAT('tt:', t.old_id)
-            WHERE p.page_namespace = 0
+            WHERE p.page_namespace IN (0, 120)
               AND p.page_title IN ({placeholders})
         """
 
@@ -1215,7 +1215,7 @@ class RaiseWikibaseBackend(BackendStrategy):
             JOIN page AS p
                 ON p.page_latest = s.slot_revision_id
             WHERE t.{column} IN ({placeholders})
-              AND p.page_namespace = 0
+              AND p.page_namespace IN (0, 120)
               AND p.page_title REGEXP '^Q[0-9]+$'
         """
 

@@ -188,10 +188,21 @@ class DBConnection:
         return page_id
 
     def get_rev_id(self):
-        """Returns the last revision_id (int) in revision-table"""
+        """Returns the highest allocated revision ID."""
         cur = self.conn.cursor()
-        q = "SELECT max(rev_id) FROM revision"
-        cur.execute(q)
+        cur.execute("""
+            SELECT GREATEST(
+                COALESCE(
+                    (SELECT MAX(rev_id) FROM revision), 0
+                ),
+                COALESCE(
+                    (SELECT MAX(slot_revision_id) FROM slots), 0
+                ),
+                COALESCE(
+                    (SELECT MAX(ar_rev_id) FROM archive), 0
+                )
+            )
+        """)
         rev_id = cur.fetchone()[0]
         cur.close()
         return rev_id
