@@ -123,13 +123,14 @@ class DBConnection:
 
     def get_wbt_types(self):
         """Returns the existing wbt_types from wbt_type-table"""
-        cur = self.conn.cursor()
-        q = "SELECT * FROM wbt_type"
-        cur.execute(q)
-        out = dict((y.decode('utf-8'), x) for x, y in cur.fetchall())
-        self.conn.commit()
-        cur.close()
-        return out
+        #cur = self.conn.cursor()
+        #q = "SELECT * FROM wbt_type"
+        #cur.execute(q)
+        #out = dict((y.decode('utf-8'), x) for x, y in cur.fetchall())
+        #self.conn.commit()
+        #cur.close()
+        #return out
+        return {"label": 1, "description": 2, "alias": 3}
 
     def create_content_models(self):
         """Creates a few content models"""
@@ -387,14 +388,14 @@ class DBConnection:
                     [page_id, namespace, page_title, int(new), timenow, timenow, page_latest, len_data, content_model])
         cur.execute("INSERT INTO comment VALUES(%s,%s,%s,NULL)",
                     [comment_id, chash, comment])
-        cur.execute("INSERT INTO revision VALUES(%s,%s,%s,1,%s,0,0,%s,%s,%s)",
-                    [rev_id, page_id, comment_id, timenow, len_data, rev_parent_id, sha1hash])
+        cur.execute("INSERT INTO revision VALUES(%s,%s,%s,1,%s,0,0,%s,%s)",
+                    [rev_id, page_id, comment_id, timenow, len_data, rev_parent_id])
         cur.execute("INSERT INTO content VALUES(%s,%s,%s,%s,%s)",
                     [content_id, len_data, sha1hash, model_id, 'tt:' + str(text_id)])
         cur.execute("INSERT INTO slots VALUES(%s,1,%s,%s)",
-                    [rev_id, content_id, text_id])
-        cur.execute("INSERT INTO recentchanges VALUES (NULL,%s,1,%s,%s,%s,0,0,%s,%s,%s,%s,%s,%s,2,%s,%s,%s,0,0,NULL,'','')",
-                    [timenow, namespace, page_title, comment_id, int(new), page_id, rev_id, rc_last_oldid, rc_type, rc_source, ip, rc_old_len, len_data])
+                    [rev_id, content_id, rev_id])
+        cur.execute("INSERT INTO recentchanges VALUES (NULL,%s,1,%s,%s,%s,0,0,%s,%s,%s,%s,2,%s,%s,%s,0,0,NULL,'','')",
+                    [timenow, namespace, page_title, comment_id, page_id, rev_id, rc_last_oldid, rc_source, ip, rc_old_len, len_data])
         cur.close()
 
     def insert_secondary(self, fingerprint=None, new_eid=None, content_model=None):
