@@ -115,11 +115,11 @@ class DBConnection:
 
     def create_wbt_types(self):
         """Creates three wbt_types: label, description and alias"""
-        cur = self.conn.cursor()
-        q = "INSERT IGNORE INTO wbt_type (wby_name ) VALUES('label'),('description'),('alias')"
-        cur.execute(q)
-        self.conn.commit()
-        cur.close()
+        #cur = self.conn.cursor()
+        #q = "INSERT IGNORE INTO wbt_type (wby_name ) VALUES('label'),('description'),('alias')"
+        #cur.execute(q)
+        #self.conn.commit()
+        #cur.close()
 
     def get_wbt_types(self):
         """Returns the existing wbt_types from wbt_type-table"""
