@@ -1,6 +1,10 @@
 """New mapping processor implementation using a composable pipeline."""
 
 from __future__ import annotations
+from .pipeline.conditions import (
+    ConditionEvaluator,
+    combine_conditions,
+)
 
 from pathlib import Path
 from datetime import datetime
@@ -15,6 +19,7 @@ from wbk.mapping.models import (
     MappingConfig,
     ItemSearchMode,
     UpdateAction,
+    StatementDefinition,
 )
 from .pipeline import (
     MappingContext,
@@ -39,7 +44,9 @@ class MappingProcessor:
     def __init__(self) -> None:
         self._chunk_size = 1000
         self.value_resolver = ValueResolver()
-        self.claim_builder = ClaimBuilder(self.value_resolver)
+        self.condition_evaluator = ConditionEvaluator()
+        
+        self.claim_builder = ClaimBuilder(self.value_resolver,  self.condition_evaluator)
         self.item_search_service = ItemSearchService()
         self.creator = CreateItemsStep(
             claim_builder=self.claim_builder,
@@ -151,7 +158,30 @@ class MappingProcessor:
         columns: set[str] = set()
         columns.update(self._collect_item_identity_columns(mapping_rule))
         columns.update(self._collect_statement_input_columns(mapping_rule))
+        columns.update(self._collect_condition_columns(mapping_rule))
         return [col for col in columns if col]
+
+    def _collect_condition_columns(
+        self,
+        mapping_rule: MappingRule,
+    ) -> set[str]:
+        """Collect dataframe columns referenced by conditions."""
+        columns: set[str] = set()
+
+        # Mapping-level condition
+        columns.update(
+            self.condition_evaluator.get_columns(mapping_rule.condition)
+        )
+
+        # Statement-level conditions, including nested statements
+        for statement in self._iter_statement_tree(
+            mapping_rule.statements or []
+        ):
+            columns.update(
+                self.condition_evaluator.get_columns(statement.condition)
+            )
+
+        return columns
 
     def _collect_template_or_plain_column(
         self,
@@ -190,20 +220,39 @@ class MappingProcessor:
 
     def _iter_statement_tree(
         self,
-        statements: list[object] | None,
-    ) -> Iterator[object]:
-        if not statements:
-            return
+        statements: list[StatementDefinition] | None,
+    ) -> Iterator[StatementDefinition]:
+        """Yield all statements, qualifiers and references."""
 
-        stack: list[object] = list(reversed(statements))
-        while stack:
-            statement = stack.pop()
+        for statement, _ in self._iter_statement_conditions(
+            statements
+        ):
             yield statement
 
-            references = getattr(statement, "references", None) or []
-            qualifiers = getattr(statement, "qualifiers", None) or []
-            stack.extend(reversed(references))
-            stack.extend(reversed(qualifiers))
+    def _iter_statement_conditions(
+        self,
+        statements: list[StatementDefinition] | None,
+        parent_condition: str | None = None,
+    ) -> Iterator[tuple[StatementDefinition, str | None]]:
+        """Yield statements with their effective conditions including parent conditions"""
+
+        for statement in statements or []:
+            condition = combine_conditions(
+                parent_condition,
+                statement.condition,
+            )
+
+            yield statement, condition
+
+            yield from self._iter_statement_conditions(
+                statement.qualifiers,
+                condition,
+            )
+
+            yield from self._iter_statement_conditions(
+                statement.references,
+                condition,
+            )
 
     def _collect_statement_input_columns(
         self,
@@ -246,6 +295,15 @@ class MappingProcessor:
         dataframe: pd.DataFrame,
         mapping_rule: MappingRule,
     ) -> pd.DataFrame:
+        condition_columns = self._collect_condition_columns(mapping_rule)
+        missing_columns = condition_columns - set(dataframe.columns)
+
+        if missing_columns:
+            raise ValueError(
+                f"Unknown condition columns: "
+                f"{', '.join(sorted(missing_columns))}"
+            )
+    
         required_columns = self._required_columns(mapping_rule)
         selected_columns = [col for col in required_columns if col in dataframe.columns]
         filtered = dataframe[selected_columns].copy()
@@ -358,20 +416,37 @@ class MappingProcessor:
         """Collect wikibase-item lookups needed for value resolution."""
 
         label_only: set[str] = set()
+
         unique_keys_by_property: dict[
             str, set[tuple[str | None, str]]
         ] = {}
-        label_description_keys: set[tuple[str | None, str]] = set()
 
-        for statement in self._iter_statement_tree(statements):
-            datatype = context.get_property_datatype(statement.property)
+        label_description_keys: set[
+            tuple[str | None, str]
+        ] = set()
+
+        for statement, condition in self._iter_statement_conditions(
+            statements
+        ):
+            datatype = context.get_property_datatype(
+                statement.property
+            )
 
             if datatype != "wikibase-item":
                 continue
 
+            statement_df = self.condition_evaluator.filter_dataframe(
+                condition,
+                dataframe,
+            )
+
+            if statement_df.empty:
+                continue
+
             l_only, u_keys, ld_keys = (
                 self.value_resolver.extract_item_lookups(
-                    statement.value, dataframe
+                    statement.value,
+                    statement_df,
                 )
             )
 
@@ -674,10 +749,17 @@ class MappingProcessor:
         seen_search_keys: set[object],
     ) -> pd.DataFrame | None:
         filtered_df = self._filter_dataframe(dataframe, mapping)
+        
+        filtered_df = self.condition_evaluator.filter_dataframe(
+            mapping.condition,
+            filtered_df,
+        )
+        
         filtered_df = self._drop_seen_filtered_rows(
             filtered_df,
             seen_filtered_rows,
         )
+        
         if filtered_df.empty:
             return None
 

@@ -85,6 +85,7 @@ class StatementDefinition(BaseModel):
     qualifiers: list[StatementDefinition] | None = None
     references: list[StatementDefinition] | None = None
     rank: str | None = None
+    condition: str | None = None
     
 class MappingRule(BaseModel):
     update_action: UpdateAction | None = None
@@ -93,6 +94,7 @@ class MappingRule(BaseModel):
     label: str | None = None
     description: str | None = None
     statements: List[StatementDefinition] | None = None
+    condition: str | None = None
 
 class CSVFileConfig(BaseModel):
     file_path: str

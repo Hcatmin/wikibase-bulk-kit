@@ -8,14 +8,22 @@ from RaiseWikibase.datamodel import claim, snak, entity, label, description
 
 from ..models import StatementDefinition
 from .context import MappingContext
+from .conditions import ConditionEvaluator
 from .value_resolution import ValueResolver
 
 
 class ClaimBuilder:
     """Builds snaks and claims for statements, qualifiers, and references."""
 
-    def __init__(self, value_resolver: ValueResolver | None = None) -> None:
+    def __init__(
+        self,
+        value_resolver: ValueResolver | None = None,
+        condition_evaluator: ConditionEvaluator | None = None,
+    ) -> None:
         self.value_resolver = value_resolver or ValueResolver()
+        self.condition_evaluator = (
+            condition_evaluator or ConditionEvaluator()
+        )
 
     def _create_snak(
         self,
@@ -68,11 +76,24 @@ class ClaimBuilder:
         row: pd.Series,
         context: MappingContext,
     ) -> list[dict]:
+
         snaks: list[dict] = []
+
         if not statements:
             return snaks
+
         for statement in statements:
-            snaks.append(self._create_snak(statement, row, context))
+
+            # Skip qualifiers or references whose condition is false
+            if not self.condition_evaluator.evaluate(
+                statement.condition, row
+            ):
+                continue
+
+            snaks.append(
+                self._create_snak(statement, row, context)
+            )
+
         return snaks
 
     @staticmethod
@@ -103,6 +124,13 @@ class ClaimBuilder:
         row: pd.Series,
         context: MappingContext,
     ) -> dict | None:
+    
+        # Skip statements whose condition is false
+        if not self.condition_evaluator.evaluate(
+            statement.condition, row
+        ):
+            return None
+        
         property_id, datatype = context.get_property_info(statement.property)
         if not property_id:
             return None

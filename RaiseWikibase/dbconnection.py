@@ -3,7 +3,7 @@ import os
 import random
 import string
 import MySQLdb
-from RaiseWikibase.docker import docker_names, docker_env, docker_ports
+from RaiseWikibase.docker import docker_names, docker_env, docker_inspect
 from RaiseWikibase.mwbot import MWBot
 import re
 import datetime
@@ -13,7 +13,6 @@ class DBConnection:
     def __init__(self):
         [self.docker_mysql, self.docker_wikibase] = docker_names()
         self.mysql_env = docker_env(self.docker_mysql)
-        self.mysql_ports = docker_ports(self.docker_mysql)
         self.wikibase_env = docker_env(self.docker_wikibase)
         self.conn = self.mysql_connect()
         self.user_id = self.get_admin_user_id()
@@ -25,15 +24,18 @@ class DBConnection:
 
     def mysql_connect(self):
         """Helper function connecting to SQL database."""
+        host, port = self._get_mysql_endpoint(self.docker_mysql)
+
         conn = MySQLdb.connect(
             database=self.mysql_env["MYSQL_DATABASE"],
             user=self.mysql_env["MYSQL_USER"],
             password=self.mysql_env["MYSQL_PASSWORD"],
-            host=self.mysql_ports["3306/tcp"][0]["HostIp"],
-            port=int(self.mysql_ports["3306/tcp"][0]["HostPort"])
+            host=host,
+            port=port,
+            charset="utf8mb4",
         )
-        conn.autocommit = False
-        conn.charset = 'utf-8'
+
+        conn.autocommit(False)
         return conn
 
     def get_admin_user_id(self):
@@ -517,3 +519,38 @@ class DBConnection:
             datatype = self._get_property_datatype(numeric_id)
 
         return property_id, datatype
+
+    @staticmethod
+    def _get_mysql_endpoint(container: str) -> tuple[str, int]:
+        """Discover the MySQL host and port from Docker metadata."""
+
+        settings = docker_inspect(container)
+        network_settings = settings.get("NetworkSettings", {})
+
+        # First try a published port.
+        ports = network_settings.get("Ports") or {}
+        port_bindings = ports.get("3306/tcp")
+
+        if port_bindings:
+            binding = port_bindings[0]
+            host = binding["HostIp"]
+            port = int(binding["HostPort"])
+
+            if host in ("", "0.0.0.0"):
+                host = "127.0.0.1"
+            elif host == "::":
+                host = "::1"
+
+            return host, port
+
+        # Otherwise use the internal Docker network.
+        networks = network_settings.get("Networks") or {}
+
+        for network in networks.values():
+            host = network.get("IPAddress")
+            if host:
+                return host, 3306
+        
+        raise RuntimeError(
+            f"Could not determine the MySQL container address: {container}"
+        )
