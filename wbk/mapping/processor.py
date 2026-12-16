@@ -105,6 +105,7 @@ class MappingProcessor:
             delimiter=delimiter,
             decimal=decimal_separator,
             chunksize=self.chunk_size,
+            dtype=str,
         )
 
     @staticmethod
